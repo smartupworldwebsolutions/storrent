@@ -1,5 +1,6 @@
+*.spec
+.pytest_cache/
+Output/
 __pycache__/
 build/
 dist/
-Output/
-*.spec

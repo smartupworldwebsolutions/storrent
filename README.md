@@ -15,10 +15,17 @@ Get the latest installer from the [Releases](../../releases) page.
 - Bandwidth scheduler, 🐢 speed limiter, transfer cap (daily/monthly)
 - Seeding goals (ratio / time), move completed downloads, watch folders
 - Proxy (SOCKS/HTTP), VPN/interface binding, IP blocklists, encryption
+- Torrent priority (queue order), first and last pieces first, super seeding
+- When all downloads finish: exit, sleep, hibernate or shut down
+- Run your own program and/or a Microsoft Defender scan when a download completes
+- Port status indicator, recent folders, show/hide columns, portable mode
 
 ## Build from source
 Windows: install Python 3.11 and Inno Setup 6, then run `build.bat`.
 GitHub Actions builds the installer automatically on every push (see `.github/workflows/build.yml`).
+
+## Tests
+`python -m pytest -q tests` (runs without a screen). GitHub runs them before every build.
 
 ## License
 GPL-3.0 — see [LICENSE](LICENSE).

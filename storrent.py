@@ -11,6 +11,7 @@ import ctypes
 import getpass
 import tempfile
 import datetime
+import subprocess
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections import deque
@@ -36,7 +37,7 @@ from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 # Constants & paths
 # ----------------------------------------------------------------------------
 APP_NAME = "STorrent Pro"
-APP_VERSION = "2.0.4"
+APP_VERSION = "2.1.0"
 
 # Peer flags differ between libtorrent versions (e.g. utp_socket is gone in 2.1) - never assume they exist.
 def _pf(*names):
@@ -59,7 +60,22 @@ except Exception:
 IPC_NAME = f"STorrentPro-{_user}"
 
 
+def app_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def is_portable():
+    # Portable mode: a file called portable.txt next to STorrent.exe keeps all data in a "Data" folder there.
+    return os.path.exists(os.path.join(app_dir(), "portable.txt"))
+
+
 def _data_dir():
+    if os.environ.get("STORRENT_DATA_DIR"):          # used by the automatic tests
+        return os.environ["STORRENT_DATA_DIR"]
+    if is_portable():
+        return os.path.join(app_dir(), "Data")
     if IS_WIN:
         return os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "STorrent")
     return os.path.join(os.path.expanduser("~"), ".storrent")
@@ -95,7 +111,10 @@ DEFAULTS = {
     # General
     "theme": "System", "start_with_windows": False, "start_minimized": True,
     "append_incomplete_ext": False, "preallocate": False, "prevent_standby": True,
-    "notify_complete": True,
+    "notify_complete": True, "check_updates": True, "watch_clipboard": False,
+    # When a download completes
+    "run_on_complete": False, "run_on_complete_cmd": "", "defender_scan": False,
+    "when_done_action": "Nothing",
     # Privacy
     "anonymous_mode": False,
     # UI
@@ -139,8 +158,10 @@ DEFAULTS = {
     "rss_feeds": [], "rss_filters": [], "rss_auto_download": False, "rss_refresh_min": 30,
     # Internal state
     "torrent_labels": {}, "finished_hashes": [], "goal_done": [], "stored_torrents": {},
-    "rss_seen": [],
+    "rss_seen": [], "recent_folders": [], "table_header_state": "",
 }
+WHEN_DONE_ACTIONS = ["Nothing", "Exit STorrent", "Sleep", "Hibernate", "Shut down"]
+MAX_HTTP_BYTES = 20 * 1024 * 1024     # biggest RSS feed / .torrent file we download
 
 
 # ----------------------------------------------------------------------------
@@ -214,6 +235,50 @@ def alert_mask():
     except Exception:
         c = lt.alert.category_t
         return int(c.error_notification) | int(c.status_notification) | int(c.storage_notification)
+
+
+def in_time_window(start_hour, end_hour, hour):
+    """True if hour is inside [start, end); a window like 22 -> 6 runs overnight. start == end = all day."""
+    if start_hour == end_hour:
+        return True
+    if start_hour < end_hour:
+        return start_hour <= hour < end_hour
+    return hour >= start_hour or hour < end_hour
+
+
+def expand_command(cmd, values):
+    """Fills %N %F %D %L %I %Z placeholders in the user's 'run when complete' command."""
+    out = cmd
+    for k, v in values.items():
+        out = out.replace("%" + k, str(v))
+    return out
+
+
+def fmt_peer(ip):
+    host, port = ip[0], ip[1]
+    return f"[{host}]:{port}" if ":" in str(host) else f"{host}:{port}"
+
+
+def system_uptime_seconds():
+    if IS_WIN:
+        try:
+            ctypes.windll.kernel32.GetTickCount64.restype = ctypes.c_uint64
+            return ctypes.windll.kernel32.GetTickCount64() / 1000.0
+        except Exception:
+            return 1e9
+    try:
+        with open("/proc/uptime") as f:
+            return float(f.read().split()[0])
+    except Exception:
+        return 1e9
+
+
+def push_recent(lst, item, keep=10):
+    item = (item or "").strip()
+    if not item:
+        return list(lst)
+    out = [item] + [x for x in lst if os.path.normcase(x) != os.path.normcase(item)]
+    return out[:keep]
 
 
 def share_ratio(s):
@@ -504,7 +569,10 @@ def parse_feed(xml_data, feed_url):
 def http_get(url, timeout=15):
     req = urllib.request.Request(url, headers={'User-Agent': f'{APP_NAME}/{APP_VERSION}'})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+        data = resp.read(MAX_HTTP_BYTES + 1)
+    if len(data) > MAX_HTTP_BYTES:
+        raise ValueError("file is too big (over 20 MB)")
+    return data
 
 
 def _ver_tuple(v):
@@ -560,15 +628,50 @@ class UrlTorrentWorker(QThread):
             self.done.emit("", str(e))
 
 
+def defender_exe():
+    for base in (os.environ.get("ProgramFiles", r"C:\Program Files"),):
+        p = os.path.join(base, "Windows Defender", "MpCmdRun.exe")
+        if os.path.exists(p):
+            return p
+    return ""
+
+
+class ScanWorker(QThread):
+    """Scans a finished download with Microsoft Defender (built into Windows). Never blocks the window."""
+    done = pyqtSignal(str, str)   # (name, result text)
+
+    def __init__(self, name, path):
+        super().__init__()
+        self.name, self.path = name, path
+
+    def run(self):
+        exe = defender_exe()
+        if not exe:
+            self.done.emit(self.name, "Microsoft Defender was not found on this PC.")
+            return
+        try:
+            flags = 0x08000000 if IS_WIN else 0          # CREATE_NO_WINDOW
+            r = subprocess.run([exe, "-Scan", "-ScanType", "3", "-File", self.path],
+                               capture_output=True, text=True, timeout=3600, creationflags=flags)
+            if r.returncode == 0:
+                self.done.emit(self.name, "no threats found")
+            elif r.returncode == 2:
+                self.done.emit(self.name, "THREAT FOUND - Microsoft Defender handled it, check Windows Security")
+            else:
+                self.done.emit(self.name, f"scan ended with code {r.returncode}")
+        except Exception as e:
+            self.done.emit(self.name, f"scan failed: {e}")
+
+
 class CreateTorrentWorker(QThread):
     done = pyqtSignal(str, str)   # (output path, error)
 
-    def __init__(self, src, out, trackers, comment, private, piece_size):
+    def __init__(self, src, out, trackers, comment, private, piece_size, web_seeds=()):
         super().__init__()
-        self.args = (src, out, trackers, comment, private, piece_size)
+        self.args = (src, out, trackers, comment, private, piece_size, list(web_seeds))
 
     def run(self):
-        src, out, trackers, comment, private, piece_size = self.args
+        src, out, trackers, comment, private, piece_size, web_seeds = self.args
         try:
             fs = lt.file_storage()
             lt.add_files(fs, src)
@@ -577,6 +680,8 @@ class CreateTorrentWorker(QThread):
             t = lt.create_torrent(fs, piece_size)
             for tier, url in enumerate(trackers):
                 t.add_tracker(url, tier)
+            for url in web_seeds:
+                t.add_url_seed(url)
             t.set_creator(f"{APP_NAME} {APP_VERSION}")
             if comment:
                 t.set_comment(comment)
@@ -593,7 +698,7 @@ class CreateTorrentWorker(QThread):
 # Dialogs
 # ----------------------------------------------------------------------------
 class AddTorrentDialog(QDialog):
-    def __init__(self, parent, ti, name, default_dir, labels, start_default):
+    def __init__(self, parent, ti, name, default_dir, labels, start_default, recent=()):
         super().__init__(parent)
         self.setWindowTitle(f"Add Torrent — {name}")
         self.resize(680, 520)
@@ -602,12 +707,17 @@ class AddTorrentDialog(QDialog):
 
         form = QFormLayout()
         row = QHBoxLayout()
-        self.txt_path = QLineEdit(default_dir)
+        self.cmb_path = QComboBox()
+        self.cmb_path.setEditable(True)
+        self.cmb_path.addItems(push_recent(list(recent), default_dir, keep=15))
+        self.cmb_path.setCurrentText(default_dir)
+        self.cmb_path.setToolTip("Recently used folders are in the list")
+        self.txt_path = self.cmb_path.lineEdit()
         self.txt_path.textChanged.connect(self.update_summary)
         b = QPushButton("...")
         b.setFixedWidth(35)
         b.clicked.connect(self.browse)
-        row.addWidget(self.txt_path)
+        row.addWidget(self.cmb_path, 1)
         row.addWidget(b)
         form.addRow("Save in:", row)
         self.cmb_label = QComboBox()
@@ -617,8 +727,10 @@ class AddTorrentDialog(QDialog):
         self.chk_start = QCheckBox("Start torrent")
         self.chk_start.setChecked(start_default)
         self.chk_seq = QCheckBox("Sequential download (for streaming)")
+        self.chk_firstlast = QCheckBox("Download first and last pieces first (quick preview)")
         form.addRow(self.chk_start)
         form.addRow(self.chk_seq)
+        form.addRow(self.chk_firstlast)
         lay.addLayout(form)
 
         self.tree = None
@@ -699,6 +811,7 @@ class AddTorrentDialog(QDialog):
                      for i in range(self.tree.topLevelItemCount())]
         return {"save_path": self.txt_path.text().strip(), "label": self.cmb_label.currentText().strip(),
                 "start": self.chk_start.isChecked(), "sequential": self.chk_seq.isChecked(),
+                "first_last": self.chk_firstlast.isChecked(),
                 "priorities": prios}
 
 
@@ -726,6 +839,10 @@ class CreateTorrentDialog(QDialog):
         self.txt_trackers = QPlainTextEdit()
         self.txt_trackers.setPlaceholderText("udp://tracker.opentrackr.org:1337/announce\n(one tracker per line)")
         form.addRow("Trackers:", self.txt_trackers)
+        self.txt_webseeds = QPlainTextEdit()
+        self.txt_webseeds.setMaximumHeight(60)
+        self.txt_webseeds.setPlaceholderText("Optional web seeds: https:// links where the same files can be downloaded (one per line)")
+        form.addRow("Web seeds:", self.txt_webseeds)
         self.txt_comment = QLineEdit()
         form.addRow("Comment:", self.txt_comment)
         self.cmb_piece = QComboBox()
@@ -776,7 +893,8 @@ class CreateTorrentDialog(QDialog):
         self.progress.show()
         self.worker = CreateTorrentWorker(src, out, trackers, self.txt_comment.text().strip(),
                                           self.chk_private.isChecked(),
-                                          self.PIECES[self.cmb_piece.currentIndex()][1])
+                                          self.PIECES[self.cmb_piece.currentIndex()][1],
+                                          [w.strip() for w in self.txt_webseeds.toPlainText().splitlines() if w.strip()])
         self.worker.done.connect(lambda o, e: self.finished_create(o, e, src))
         self.worker.start()
 
@@ -793,7 +911,7 @@ class CreateTorrentDialog(QDialog):
 
 
 class PreferencesDialog(QDialog):
-    PAGES = ["General", "Privacy", "UI Settings", "Directories", "Connection", "Bandwidth",
+    PAGES = ["General", "Privacy", "UI Settings", "Directories", "When Complete", "Connection", "Bandwidth",
              "BitTorrent", "Transfer Cap", "Queueing", "Scheduler", "Label", "RSS Feeds"]
 
     def __init__(self, config, parent):
@@ -925,9 +1043,11 @@ class PreferencesDialog(QDialog):
         if IS_PACKAGED:
             c1.setEnabled(False)
             c1.setText("Start with Windows: turn on in Windows Settings > Apps > Startup")
-            c2.setEnabled(False)
+            c2.setText("When Windows starts it, open minimized to the tray")
         gl.addWidget(c1)
         gl.addWidget(c2)
+        if is_portable():
+            gl.addWidget(QLabel(f"Portable mode: all data is kept in {DATA_DIR}"))
         b = QPushButton("Make STorrent the default app for .torrent files and magnet links")
         b.setEnabled(IS_WIN)
         b.clicked.connect(self.do_associate)
@@ -945,7 +1065,13 @@ class PreferencesDialog(QDialog):
         dl.addWidget(self.chk("preallocate", "Pre-allocate all files on disk"))
         dl.addWidget(self.chk("prevent_standby", "Prevent standby (sleep) while torrents are downloading"))
         dl.addWidget(self.chk("notify_complete", "Show a notification when a download completes"))
+        dl.addWidget(self.chk("watch_clipboard", "Offer to add magnet links I copy (clipboard)"))
         lay.addWidget(grp)
+        if not IS_PACKAGED:
+            grp = QGroupBox("Updates")
+            ul = QVBoxLayout(grp)
+            ul.addWidget(self.chk("check_updates", "Tell me when a new version is out (checks GitHub, sends no personal data)"))
+            lay.addWidget(grp)
         lay.addStretch()
 
     def do_associate(self):
@@ -1034,6 +1160,29 @@ class PreferencesDialog(QDialog):
         r.addWidget(self.chk("delete_loaded_torrents", "Delete loaded .torrents"))
         tl.addLayout(r)
         tl.addLayout(self.path_row("watch_path"))
+        lay.addWidget(grp)
+        lay.addStretch()
+
+    def page_when_complete(self):
+        lay = self.new_page()
+        grp = QGroupBox("When a download completes")
+        fl = QFormLayout(grp)
+        dscan = self.chk("defender_scan", "Scan it with Microsoft Defender (free, built into Windows)")
+        dscan.setEnabled(IS_WIN)
+        fl.addRow(dscan)
+        fl.addRow(self.chk("run_on_complete", "Run this program / command:"))
+        fl.addRow(self.line("run_on_complete_cmd", placeholder='e.g.  "C:\\Tools\\unpack.bat" "%F"'))
+        help_ = QLabel("Placeholders: %N name, %F full path of the file or folder, %D save folder, "
+                       "%L label, %I info hash, %Z size in bytes. Put quotes around paths.")
+        help_.setWordWrap(True)
+        fl.addRow(help_)
+        lay.addWidget(grp)
+        grp = QGroupBox("When ALL downloads are finished")
+        al = QFormLayout(grp)
+        al.addRow("Then:", self.combo("when_done_action", WHEN_DONE_ACTIONS))
+        n = QLabel("You get 30 seconds to cancel. Also in the Options menu. Resets to Nothing after it runs once.")
+        n.setWordWrap(True)
+        al.addRow(n)
         lay.addWidget(grp)
         lay.addStretch()
 
@@ -1254,6 +1403,7 @@ class STorrentClient(QMainWindow):
         self.goal_done = set(self.config.get("goal_done", []))
         self.stored_torrents = dict(self.config.get("stored_torrents", {}))
         self.rss_seen = list(self.config.get("rss_seen", []))
+        self.first_last = set(self.config.get("first_last", []))
         self.current_filter = ("status", "All")
         self.search_query = ""
         self.session_dl = 0
@@ -1268,6 +1418,10 @@ class STorrentClient(QMainWindow):
         self._workers = []
         self._tick = 0
         self.started_at = time.time()
+        self._listen_ok = None
+        self._was_downloading = False
+        self._done_dialog = None
+        self._last_clip = ""
 
         self.ses = self.create_session()
         self.init_menu()
@@ -1281,6 +1435,7 @@ class STorrentClient(QMainWindow):
 
         self.ipc = ipc_server
         self.ipc.newConnection.connect(self.on_ipc_connection)
+        QApplication.clipboard().dataChanged.connect(self.on_clipboard_changed)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.on_tick)
@@ -1344,6 +1499,9 @@ class STorrentClient(QMainWindow):
         self.config["goal_done"] = sorted(self.goal_done)
         self.config["stored_torrents"] = self.stored_torrents
         self.config["rss_seen"] = self.rss_seen[-3000:]
+        self.config["first_last"] = sorted(ih for ih in self.first_last if ih in self.handle_by_ih)
+        if hasattr(self, "table"):
+            self.config["table_header_state"] = bytes(self.table.horizontalHeader().saveState().toBase64()).decode("ascii")
         try:
             os.makedirs(DATA_DIR, exist_ok=True)
             tmp = CONFIG_FILE + ".tmp"
@@ -1429,8 +1587,7 @@ class STorrentClient(QMainWindow):
         now = datetime.datetime.now()
         if now.weekday() not in c.get("scheduler_days", []):
             return False
-        a, b, hr = c.get("scheduler_start_hour", 9), c.get("scheduler_end_hour", 18), now.hour
-        return (a <= hr < b) if a <= b else (hr >= a or hr < b)
+        return in_time_window(int(c.get("scheduler_start_hour", 9)), int(c.get("scheduler_end_hour", 18)), now.hour)
 
     def apply_rate_limits(self):
         limited = self.alt_speed_manual or self.schedule_active()
@@ -1526,6 +1683,10 @@ class STorrentClient(QMainWindow):
         fm.addSeparator()
         self._menu_action(fm, "Exit", "Ctrl+Q", self.quit_application)
 
+        em = mb.addMenu("&Edit")
+        self._menu_action(em, "Select All", "Ctrl+A", self.select_all)
+        self._menu_action(em, "Find...", "Ctrl+F", lambda: (self.txt_search.setFocus(), self.txt_search.selectAll()))
+
         om = mb.addMenu("&Options")
         self._menu_action(om, "Preferences...", "Ctrl+P", self.open_preferences)
         om.addSeparator()
@@ -1533,10 +1694,20 @@ class STorrentClient(QMainWindow):
         self._menu_action(om, "Resume All", None, self.resume_all)
         om.addSeparator()
         self._menu_action(om, "Toggle Dark / Light Theme", "Ctrl+T", self.toggle_theme)
+        om.addSeparator()
+        wd = om.addMenu("When All Downloads Finish")
+        self.when_done_actions = {}
+        for name in WHEN_DONE_ACTIONS:
+            a = self._menu_action(wd, name, None, lambda _=False, n=name: self.set_when_done(n))
+            a.setCheckable(True)
+            self.when_done_actions[name] = a
+        self.sync_when_done_menu()
 
         hm = mb.addMenu("&Help")
         self._menu_action(hm, f"{ORG} Official Website", None,
-                          lambda: QDesktopServices.openUrl(QUrl("https://smartupworld.com")))
+                          lambda: QDesktopServices.openUrl(QUrl("https://smartupworld.com/storrent/")))
+        self._menu_action(hm, "Report a Bug / Ask for a Feature", None,
+                          lambda: QDesktopServices.openUrl(QUrl("https://github.com/smartupworldwebsolutions/storrent/issues")))
         self._menu_action(hm, "Open Data Folder", None,
                           lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(DATA_DIR)))
         self._menu_action(hm, f"About {APP_NAME}", None, self.show_about)
@@ -1563,8 +1734,8 @@ class STorrentClient(QMainWindow):
                 ("Remove + Data", lambda: self.remove_selected(True), "Remove and delete files"),
                 ("▶ Start", lambda: self.set_state_selected(False), "Start selected"),
                 ("■ Stop", lambda: self.set_state_selected(True), "Stop selected (stays in the list, press Start to resume)"),
-                ("▲", lambda: self.move_queue("up"), "Move up queue"),
-                ("▼", lambda: self.move_queue("down"), "Move down queue")):
+                ("▲", lambda: self.move_queue("up"), "Higher priority: move up the queue (Ctrl+Up)"),
+                ("▼", lambda: self.move_queue("down"), "Lower priority: move down the queue (Ctrl+Down)")):
             b = QPushButton(text)
             b.setToolTip(tip)
             if text in ("▲", "▼"):
@@ -1629,10 +1800,21 @@ class STorrentClient(QMainWindow):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setItemDelegateForColumn(3, ProgressDelegate(self.table))
+        self.table.horizontalHeaderItem(0).setToolTip("Queue order: 1 starts first. Change it with right-click > Priority")
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionsMovable(True)
+        hdr.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        hdr.customContextMenuRequested.connect(self.show_header_menu)
+        self._restore_header()
         self.table.itemSelectionChanged.connect(self.on_selection_changed)
         self.table.doubleClicked.connect(self.on_torrent_double_clicked)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.show_torrent_context_menu)
+        for keys, where in (("Ctrl+Up", "up"), ("Ctrl+Down", "down"), ("Ctrl+Home", "top"), ("Ctrl+End", "bottom")):
+            qa = QAction(self.table)
+            qa.setShortcut(keys)
+            qa.triggered.connect(lambda _=False, w=where: self.move_queue(w))
+            self.table.addAction(qa)
         del_act = QAction(self.table)
         del_act.setShortcut(QKeySequence.StandardKey.Delete)
         del_act.triggered.connect(lambda: self.remove_selected(False))
@@ -1732,6 +1914,11 @@ class STorrentClient(QMainWindow):
 
         self.status_label = QLabel("Starting...")
         self.statusBar().addWidget(self.status_label, 1)
+        self.port_label = QLabel()
+        self.port_label.setToolTip("Green: other people can connect to you (fastest). "
+                                   "Orange: only you can connect out - downloads still work, often slower. "
+                                   "Turn on UPnP in Preferences > Connection or forward the port in your router.")
+        self.statusBar().addPermanentWidget(self.port_label)
 
     def log(self, msg):
         if hasattr(self, "log_view"):
@@ -1920,14 +2107,17 @@ class STorrentClient(QMainWindow):
         default_dir = save_dir or c.get("save_path") or DEFAULT_DL
         start = not c.get("dont_start_auto", False)
         seq = False
+        first_last = False
         need_dialog = interactive and save_dir is None and (
             c.get("ask_save_dir") or not c.get("use_default_save_path", True) or not os.path.isdir(default_dir))
         if need_dialog:
-            dlg = AddTorrentDialog(self, ti, name, default_dir, c.get("labels", []), start)
+            dlg = AddTorrentDialog(self, ti, name, default_dir, c.get("labels", []), start, c.get("recent_folders", []))
             if dlg.exec() != QDialog.DialogCode.Accepted:
                 return None
             v = dlg.values()
             default_dir, label, start, seq = v["save_path"] or default_dir, v["label"], v["start"], v["sequential"]
+            first_last = v["first_last"]
+            c["recent_folders"] = push_recent(c.get("recent_folders", []), default_dir, keep=15)
             if v["priorities"] is not None:
                 params.file_priorities = v["priorities"]
         try:
@@ -1947,20 +2137,34 @@ class STorrentClient(QMainWindow):
         if seq:
             params.flags |= lt.torrent_flags.sequential_download
 
+        new_trackers = list(getattr(params, "trackers", []) or [])
         before = set(self.handle_by_ih)
         try:
             h = self.ses.add_torrent(params)
         except Exception as e:
+            if "duplicate" in str(e).lower():        # libtorrent 2.0 raises, 2.1 returns the existing torrent
+                self.log(f"Already in the list: {name}")
+                if interactive:
+                    QMessageBox.information(self, "Already added", f"'{name}' is already in your list.")
+                return None
             self.log(f"Could not add {name}: {e}")
             if interactive:
                 QMessageBox.warning(self, "Add torrent", f"Could not add torrent:\n{e}")
             return None
         ih = ih_of(h)
         if ih in before:
+            have = {t["url"] for t in h.trackers()}
+            added = [u for u in new_trackers if u not in have]
+            for u in added:
+                h.add_tracker({"url": u, "tier": len(have)})
+            msg = f"'{name}' is already in your list." + (f" Added {len(added)} new tracker(s) to it." if added else "")
+            self.log(msg)
             if interactive:
-                QMessageBox.information(self, "Already added", f"'{name}' is already in your list.")
+                QMessageBox.information(self, "Already added", msg)
             return h
         self._register_handle(h)
+        if first_last:
+            self.set_first_last([h], True)
         if label:
             if label not in c.setdefault("labels", []):
                 c["labels"].append(label)
@@ -2027,13 +2231,16 @@ class STorrentClient(QMainWindow):
             if not p.endswith(INCOMPLETE_EXT):
                 h.rename_file(i, p + INCOMPLETE_EXT)
 
-    def strip_incomplete_ext(self, h, only_index=None):
+    def strip_incomplete_ext(self, h, only_index=None, only_complete=False):
         if not h.is_valid() or not h.has_metadata():
             return
         fs = h.torrent_file().files()
+        progress = h.file_progress() if only_complete else None
         for i in range(fs.num_files()):
             if only_index is not None and i != only_index:
                 continue
+            if progress is not None and progress[i] < fs.file_size(i):
+                continue                        # skipped / unfinished file keeps its .!st name
             p = fs.file_path(i)
             if p.endswith(INCOMPLETE_EXT):
                 h.rename_file(i, p[:-len(INCOMPLETE_EXT)])
@@ -2122,7 +2329,9 @@ class STorrentClient(QMainWindow):
                 os.remove(os.path.join(STATE_DIR, f"{ih}.fastresume"))
             except OSError:
                 pass
-            self.ses.remove_torrent(h, lt.session.delete_files if delete_data else 0)
+            self.first_last.discard(ih)
+            flag = getattr(lt.session, "delete_files", None) or getattr(lt.options_t, "delete_files", 1)
+            self.ses.remove_torrent(h, int(flag) if delete_data else 0)
             self.log(f"Removed{' with data' if delete_data else ''}: {name}")
         self.save_config()
         self.table.clearSelection()
@@ -2206,9 +2415,12 @@ class STorrentClient(QMainWindow):
         self._menu_action(m, "Force Start", None, lambda: self.set_state_selected(False, force=True))
         self._menu_action(m, "Stop", None, lambda: self.set_state_selected(True))
         m.addSeparator()
-        q = m.addMenu("Queue")
-        for text, where in (("Move to Top", "top"), ("Move Up", "up"), ("Move Down", "down"), ("Move to Bottom", "bottom")):
+        q = m.addMenu("Priority (queue order)")
+        for text, where in (("Highest - move to top", "top"), ("Higher - move up", "up"),
+                            ("Lower - move down", "down"), ("Lowest - move to bottom", "bottom")):
             self._menu_action(q, text, None, lambda _=False, w=where: self.move_queue(w))
+        q.addSeparator()
+        self._menu_action(q, "Force start (ignore the queue)", None, lambda: self.set_state_selected(False, force=True))
         lm = m.addMenu("Label")
         self._menu_action(lm, "(None)", None, lambda: self.assign_label(hs, ""))
         lm.addSeparator()
@@ -2219,14 +2431,33 @@ class STorrentClient(QMainWindow):
         self._menu_action(m, "Bandwidth Limits...", None, self.set_limits_selected)
         self._menu_action(m, "Move Data To...", None, self.move_data_selected)
         m.addSeparator()
+        fl_on = all(ih_of(x) in self.first_last for x in hs)
+        a = self._menu_action(m, "Download First && Last Pieces First", None,
+                              lambda: self.set_first_last(hs, not fl_on))
+        a.setCheckable(True)
+        a.setChecked(fl_on)
+        ss_flag = getattr(lt.torrent_flags, "super_seeding", None)
+        if ss_flag is not None:
+            ss_on = all(bool(x.status().flags & ss_flag) for x in hs)
+            a = self._menu_action(m, "Super Seeding (when you are the first seeder)", None,
+                                  lambda: self.set_super_seeding(hs, not ss_on))
+            a.setCheckable(True)
+            a.setChecked(ss_on)
+        m.addSeparator()
         self._menu_action(m, "Force Re-check", None, lambda: [x.force_recheck() for x in hs])
         self._menu_action(m, "Force Re-announce", None, self.reannounce_selected)
         self._menu_action(m, "Copy Magnet URI", None,
-                          lambda: QApplication.clipboard().setText("\n".join(lt.make_magnet_uri(x) for x in hs)))
+                          lambda: self._copy_quiet("\n".join(lt.make_magnet_uri(x) for x in hs)))
+        self._menu_action(m, "Copy Info Hash", None, lambda: self._copy_quiet("\n".join(ih_of(x) for x in hs)))
+        self._menu_action(m, "Select All", "Ctrl+A", self.select_all)
         m.addSeparator()
         self._menu_action(m, "Remove", None, lambda: self.remove_selected(False))
         self._menu_action(m, "Remove And Delete Data", None, lambda: self.remove_selected(True))
         m.exec(self.table.viewport().mapToGlobal(pos))
+
+    def _copy_quiet(self, text):
+        self._last_clip = text.strip()          # don't offer to re-add what we copied ourselves
+        QApplication.clipboard().setText(text)
 
     def assign_label(self, hs, label_name):
         for h in hs:
@@ -2246,6 +2477,183 @@ class STorrentClient(QMainWindow):
                 self.config["labels"].append(lbl)
                 self.rebuild_sidebar_labels()
             self.assign_label(hs, lbl)
+
+    # ------------------------------------------------------------------ priority / pieces / misc
+    def select_all(self):
+        if self.table.hasFocus() or not QApplication.focusWidget() or not isinstance(
+                QApplication.focusWidget(), (QLineEdit, QPlainTextEdit, QTextEdit)):
+            self.table.selectAll()
+        else:
+            QApplication.focusWidget().selectAll()
+
+    def set_first_last(self, hs, on):
+        """Downloads the first and last pieces of every wanted file first (quick preview)."""
+        for h in hs:
+            ih = ih_of(h)
+            if on:
+                self.first_last.add(ih)
+            else:
+                self.first_last.discard(ih)
+            if not h.has_metadata():
+                continue                     # done again when the metadata arrives
+            ti = h.torrent_file()
+            fs = ti.files()
+            plen = ti.piece_length()
+            fprios = h.file_priorities()
+            pp = list(h.get_piece_priorities())
+            for i in range(fs.num_files()):
+                size = fs.file_size(i)
+                if size <= 0 or (i < len(fprios) and fprios[i] == 0):
+                    continue
+                first = fs.file_offset(i) // plen
+                last = (fs.file_offset(i) + size - 1) // plen
+                for piece in {first, last}:
+                    if piece < len(pp):
+                        pp[piece] = 7 if on else max(fprios[i] if i < len(fprios) else 4, 1)
+            h.prioritize_pieces(pp)
+        self.save_config()
+
+    def set_super_seeding(self, hs, on):
+        flag = getattr(lt.torrent_flags, "super_seeding", None)
+        if flag is None:
+            return
+        for h in hs:
+            if on:
+                h.set_flags(flag)
+            else:
+                h.unset_flags(flag)
+
+    def set_when_done(self, name):
+        self.config["when_done_action"] = name
+        self.save_config()
+        self.sync_when_done_menu()
+        if name != "Nothing":
+            self.log(f"When all downloads finish: {name}")
+
+    def sync_when_done_menu(self):
+        cur = self.config.get("when_done_action", "Nothing")
+        for n, a in getattr(self, "when_done_actions", {}).items():
+            a.setChecked(n == cur)
+
+    def check_all_done(self, any_downloading):
+        """Runs the 'when all downloads finish' action once the last download has finished."""
+        action = self.config.get("when_done_action", "Nothing")
+        was = self._was_downloading
+        self._was_downloading = any_downloading
+        if action == "Nothing" or any_downloading or not was or self._done_dialog is not None:
+            return
+        self.log(f"All downloads finished - {action} in 30 seconds unless cancelled.")
+        dlg = QMessageBox(QMessageBox.Icon.Information, APP_NAME,
+                          f"All downloads are finished.\n{action} in 30 seconds.",
+                          QMessageBox.StandardButton.Cancel, self)
+        dlg.setWindowModality(Qt.WindowModality.NonModal)
+        self._done_dialog = dlg
+        left = [30]
+        t = QTimer(dlg)
+
+        def step():
+            left[0] -= 1
+            dlg.setText(f"All downloads are finished.\n{action} in {left[0]} seconds.")
+            if left[0] <= 0:
+                t.stop()
+                dlg.done(0)
+                self._done_dialog = None
+                self.set_when_done("Nothing")
+                self.run_when_done(action)
+
+        def cancelled(_=None):
+            if t.isActive():
+                t.stop()
+                self._done_dialog = None
+                self.log("Cancelled: " + action)
+        t.timeout.connect(step)
+        dlg.rejected.connect(cancelled)
+        t.start(1000)
+        self.restore_window()
+        dlg.show()
+
+    def run_when_done(self, action):
+        self.log(f"Running: {action}")
+        if action == "Exit STorrent":
+            self.shutdown()
+            QApplication.instance().quit()
+            return
+        if not IS_WIN:
+            return
+        self.shutdown()                         # save everything first
+        flags = 0x08000000
+        try:
+            if action == "Shut down":
+                subprocess.Popen(["shutdown", "/s", "/t", "5"], creationflags=flags)
+            elif action == "Sleep":
+                ctypes.windll.powrprof.SetSuspendState(False, False, False)
+            elif action == "Hibernate":
+                subprocess.Popen(["shutdown", "/h"], creationflags=flags)
+        except Exception as e:
+            self.log(f"Could not run {action}: {e}")
+        QApplication.instance().quit()
+
+    def show_header_menu(self, pos):
+        hdr = self.table.horizontalHeader()
+        m = QMenu(self)
+        for col in range(1, self.table.columnCount()):
+            name = self.table.horizontalHeaderItem(col).text()
+            a = QAction(name, m)
+            a.setCheckable(True)
+            a.setChecked(not hdr.isSectionHidden(col))
+            a.toggled.connect(lambda on, c=col: (hdr.setSectionHidden(c, not on), self.save_config()))
+            m.addAction(a)
+        m.addSeparator()
+        m.addAction("Reset columns", self.reset_header)
+        m.exec(hdr.mapToGlobal(pos))
+
+    def reset_header(self):
+        hdr = self.table.horizontalHeader()
+        for col in range(self.table.columnCount()):
+            hdr.setSectionHidden(col, False)
+            hdr.moveSection(hdr.visualIndex(col), col)
+        self.save_config()
+
+    def _restore_header(self):
+        from PyQt6.QtCore import QByteArray
+        st = self.config.get("table_header_state", "")
+        if st:
+            try:
+                self.table.horizontalHeader().restoreState(QByteArray.fromBase64(st.encode("ascii")))
+            except Exception:
+                pass
+
+    def on_clipboard_changed(self):
+        if not self.config.get("watch_clipboard"):
+            return
+        try:
+            text = QApplication.clipboard().text().strip()
+        except Exception:
+            return
+        if not text.lower().startswith("magnet:?") or text == self._last_clip or "\n" in text:
+            return
+        self._last_clip = text
+        known = {lt.make_magnet_uri(h).split("&")[0].lower() for h in self.handles if h.is_valid()}
+        if text.split("&")[0].lower() in known:
+            return
+        if QMessageBox.question(self, APP_NAME, "You copied a magnet link. Add it to STorrent?") \
+                == QMessageBox.StandardButton.Yes:
+            self.add_magnet_link(text)
+
+    def update_port_label(self):
+        try:
+            incoming = self.ses.status().has_incoming_connections
+        except Exception:
+            incoming = None
+        port = self.ses.listen_port() if hasattr(self.ses, "listen_port") else self.config.get("listen_port")
+        if self._listen_ok is False:
+            text, color = f"● Port {port}: cannot listen (check VPN / interface)", "#d9534f"
+        elif incoming:
+            text, color = f"● Port {port}: open", "#2e9f4b"
+        else:
+            text, color = f"● Port {port}: not reachable from outside", "#e08a00"
+        self.port_label.setText(text)
+        self.port_label.setStyleSheet(f"color: {color};")
 
     # ------------------------------------------------------------------ files / playback
     def show_file_context_menu(self, pos):
@@ -2469,7 +2877,7 @@ class STorrentClient(QMainWindow):
             self.peers_table.setRowCount(len(peers))
             for i, p in enumerate(peers):
                 client = p.client.decode('utf-8', 'ignore') if isinstance(p.client, bytes) else str(p.client)
-                set_cell(self.peers_table, i, 0, f"{p.ip[0]}:{p.ip[1]}")
+                set_cell(self.peers_table, i, 0, fmt_peer(p.ip))
                 set_cell(self.peers_table, i, 1, client)
                 set_cell(self.peers_table, i, 2, f"{p.progress * 100:.1f}%")
                 set_cell(self.peers_table, i, 3, fmt_speed(p.down_speed))
@@ -2538,6 +2946,8 @@ class STorrentClient(QMainWindow):
                 self.on_torrent_finished(a.handle)
             elif isinstance(a, lt.metadata_received_alert):
                 self.apply_incomplete_ext(a.handle)
+                if ih_of(a.handle) in self.first_last:
+                    self.set_first_last([a.handle], True)
                 request_resume(a.handle)
                 self.log(f"Metadata received: {a.handle.status().name}")
             elif isinstance(a, (lt.torrent_error_alert, lt.file_error_alert)):
@@ -2547,7 +2957,12 @@ class STorrentClient(QMainWindow):
                 self.log(a.message())
             elif isinstance(a, lt.storage_moved_failed_alert):
                 self.log(f"Move failed: {a.message()}")
-            elif isinstance(a, (lt.listen_failed_alert, lt.portmap_error_alert)):
+            elif isinstance(a, lt.listen_failed_alert):
+                self._listen_ok = False
+                self.log(a.message())
+            elif isinstance(a, lt.listen_succeeded_alert):
+                self._listen_ok = True
+            elif isinstance(a, lt.portmap_error_alert):
                 self.log(a.message())
 
     def write_resume(self, a):
@@ -2570,7 +2985,7 @@ class STorrentClient(QMainWindow):
         if not h.is_valid():
             return
         ih = ih_of(h)
-        self.strip_incomplete_ext(h)
+        self.strip_incomplete_ext(h, only_complete=True)
         s = h.status()
         if ih not in self.finished_set:
             self.finished_set.add(ih)
@@ -2578,6 +2993,7 @@ class STorrentClient(QMainWindow):
                 self.log(f"Download complete: {s.name}")
                 if self.config.get("notify_complete", True):
                     self.notify("Download complete", s.name)
+                self.after_complete(h, s, ih)
             self.move_completed(h, s)
             if self.config.get("move_finished_torrents") and ih in self.stored_torrents:
                 src = self.stored_torrents[ih]
@@ -2592,6 +3008,31 @@ class STorrentClient(QMainWindow):
                         self.log(f"Could not move .torrent: {e}")
             self.save_config()
         request_resume(h)
+
+    def after_complete(self, h, s, ih):
+        """Optional Defender scan and user command for a download that just finished."""
+        content = os.path.join(s.save_path, s.name) if s.name else s.save_path
+        if self.config.get("defender_scan") and IS_WIN and os.path.exists(content):
+            w = ScanWorker(s.name, content)
+
+            def done(name, result, w=w):
+                if w in self._workers:
+                    self._workers.remove(w)
+                self.log(f"Defender scan of {name}: {result}")
+                if "THREAT" in result:
+                    self.notify("Threat found", f"{name}: {result}")
+            w.done.connect(done)
+            self._workers.append(w)
+            w.start()
+        cmd = self.config.get("run_on_complete_cmd", "").strip()
+        if self.config.get("run_on_complete") and cmd:
+            full = expand_command(cmd, {"N": s.name, "F": content, "D": s.save_path,
+                                        "L": self.torrent_labels.get(ih, ""), "I": ih, "Z": s.total_wanted})
+            try:
+                subprocess.Popen(full, shell=True, cwd=s.save_path if os.path.isdir(s.save_path) else None)
+                self.log(f"Ran: {full}")
+            except Exception as e:
+                self.log(f"Could not run the completion command: {e}")
 
     def move_completed(self, h, s):
         c = self.config
@@ -2621,6 +3062,11 @@ class STorrentClient(QMainWindow):
             if not fname.lower().endswith(".torrent"):
                 continue
             full = os.path.join(d, fname)
+            try:
+                if time.time() - os.path.getmtime(full) < 3:
+                    continue                    # still being copied/downloaded: try again next round
+            except OSError:
+                continue
             self.log(f"Watch folder: loading {fname}")
             self.add_torrent_file(full, interactive=False)
             try:
@@ -2744,6 +3190,9 @@ class STorrentClient(QMainWindow):
         if tick:
             self.config["cap_used_bytes"] = self.config.get("cap_used_bytes", 0) + delta
             self.enforce_cap()
+            self.check_all_done(any_downloading)
+            if self._tick % 5 == 1:
+                self.update_port_label()
             want_awake = any_downloading and self.config.get("prevent_standby", True)
             if want_awake != self._keep_awake:
                 self._keep_awake = want_awake
@@ -2756,6 +3205,19 @@ class STorrentClient(QMainWindow):
         for lbl, it in self.label_items.items():
             it.setText(0, f"{lbl} ({label_counts.get(lbl, 0)})")
 
+        # While the mouse button is held on the list (drag-selecting many torrents) leave the
+        # rows alone: re-ordering them every second is what broke drag-select before 2.1.
+        if tick and QApplication.mouseButtons() != Qt.MouseButton.NoButton and \
+                self.table.viewport().underMouse():
+            rows = None
+        if rows is not None:
+            self._fill_table(rows)
+        h = self.get_selected_handle()
+        if h:
+            self.update_inspector(h)
+        self._update_status(tot_dl, tot_ul, tick)
+
+    def _fill_table(self, rows):
         # Torrent table — ordered by queue position (seeds at the end)
         rows.sort(key=lambda r: (r[1].queue_position < 0, r[1].queue_position, (r[1].name or "").lower()))
         selected = {ih_of(h) for h in self.selected_handles()}
@@ -2803,10 +3265,7 @@ class STorrentClient(QMainWindow):
                         sm.SelectionFlag.Select | sm.SelectionFlag.Rows)
             self.table.blockSignals(False)
 
-        h = self.get_selected_handle()
-        if h:
-            self.update_inspector(h)
-
+    def _update_status(self, tot_dl, tot_ul, tick):
         # Status bar, title, tray, graph
         limited = bool(self._limited)
         c = self.config
@@ -2850,7 +3309,9 @@ class STorrentClient(QMainWindow):
             f"<h2>{APP_NAME} {APP_VERSION} — Free Edition</h2>"
             f"<p><b>Developer:</b> {ORG}</p>"
             "<p><b>Website:</b> <a href='https://smartupworld.com'>https://smartupworld.com</a></p>"
-            "<p><b>License:</b> 100% Free &amp; Ad-Free</p>"
+            "<p><b>License:</b> free and open source (GPL-3.0), no ads, no tracking - "
+            "<a href='https://github.com/smartupworldwebsolutions/storrent'>source code on GitHub</a></p>"
+            + (f"<p>Portable mode - data in {DATA_DIR}</p>" if is_portable() else "") +
             f"<p>libtorrent {lt.__version__}</p>"
             "<br><p>Full-featured BitTorrent client: default and completed folders, watch folders, "
             "proxy &amp; VPN binding, IP blocklists, bandwidth scheduler, transfer cap, labels, "
@@ -2990,7 +3451,11 @@ def main():
 
     os.makedirs(DATA_DIR, exist_ok=True)
     window = STorrentClient(server, args)
-    if "--minimized" in args and QSystemTrayIcon.isSystemTrayAvailable():
+    # Store version: Windows' startup task cannot pass --minimized, so a launch in the first
+    # minutes after sign-in is treated as "started with Windows".
+    boot_start = IS_PACKAGED and not args and system_uptime_seconds() < 240 and \
+        window.config.get("start_minimized", True)
+    if ("--minimized" in args or boot_start) and QSystemTrayIcon.isSystemTrayAvailable():
         window.hide_to_tray()
     else:
         window.show()
