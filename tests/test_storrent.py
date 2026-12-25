@@ -333,3 +333,36 @@ def test_convert_dialog_runs(win):
     assert wait_for(lambda: dlg.worker is None, 30)
     assert dlg.msg.text().startswith("Done"), dlg.msg.text()
     dlg.close()
+
+
+# ---------------------------------------------------------------- 2.2 scan + VPN kill switch
+def test_interface_present():
+    ifaces = {"Ethernet": ["192.168.1.5"], "ProtonVPN": ["10.8.0.2", "fe80::1"]}
+    assert st.interface_present("protonvpn", ifaces) is True        # by name, any case
+    assert st.interface_present("10.8.0.2", ifaces) is True         # by IP
+    assert st.interface_present("10.9.9.9", ifaces) is False
+    assert st.interface_present("", ifaces) is None                 # not bound: nothing to watch
+    assert st.interface_present("10.8.0.2", None) is None           # cannot read: never pause
+    assert isinstance(st.local_interfaces(), dict)
+
+
+def test_vpn_kill_switch(win):
+    win.config["bind_interface"] = "10.8.0.2"
+    win.config["vpn_kill_switch"] = True
+    win.check_vpn({"Ethernet": ["192.168.1.5"]})
+    assert win.vpn_down and win.ses.is_paused() and not win.vpn_label.isHidden()
+    win.check_vpn({"VPN": ["10.8.0.2"]})
+    assert not win.vpn_down and not win.ses.is_paused() and win.vpn_label.isHidden()
+    win.config["vpn_kill_switch"] = False                         # switch off: never pauses
+    win.check_vpn({"Ethernet": ["192.168.1.5"]})
+    assert not win.vpn_down
+    win.config["bind_interface"] = ""
+    win.apply_session_settings()
+
+
+def test_scan_menu_without_defender(win, monkeypatch):
+    shown = []
+    monkeypatch.setattr(st.QMessageBox, "information", lambda *a: shown.append(a))
+    monkeypatch.setattr(st, "defender_exe", lambda: "")
+    win.scan_selected()
+    assert shown                                                  # tells the user instead of failing

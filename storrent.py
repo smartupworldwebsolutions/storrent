@@ -144,7 +144,7 @@ DEFAULTS = {
     "enable_natpmp": True, "add_firewall_rule": True, "bind_interface": "",
     "proxy_type": "(none)", "proxy_host": "", "proxy_port": 8080, "proxy_auth": False,
     "proxy_user": "", "proxy_pass": "", "proxy_hostnames": True, "proxy_p2p": True,
-    "disable_leaks": False,
+    "disable_leaks": False, "vpn_kill_switch": True,
     # Bandwidth
     "max_ul_kbps": 0, "max_dl_kbps": 0, "max_connections": 500,
     "max_peers_per_torrent": 100, "upload_slots": 8,
@@ -310,6 +310,33 @@ def error_text(s):
     except Exception:
         pass
     return ""
+
+
+def local_interfaces():
+    """{interface name: [ip, ...]} for interfaces that are up. None if it cannot be read."""
+    try:
+        import psutil
+        stats = psutil.net_if_stats()
+        out = {}
+        for name, addrs in psutil.net_if_addrs().items():
+            if name in stats and not stats[name].isup:
+                continue
+            out[name] = [a.address.split("%")[0] for a in addrs if a.family in (2, 23, 10)]
+        return out
+    except Exception:
+        return None
+
+
+def interface_present(wanted, ifaces):
+    """Is the bound interface (a name or an IP address) still there? None = unknown."""
+    wanted = (wanted or "").strip()
+    if not wanted or ifaces is None:
+        return None
+    w = wanted.lower()
+    for name, ips in ifaces.items():
+        if name.lower() == w or w in (ip.lower() for ip in ips):
+            return True
+    return False
 
 
 def readonly_item(text=""):
@@ -1732,6 +1759,8 @@ class PreferencesDialog(QDialog):
         pl.addWidget(fw, 2, 1)
         pl.addWidget(QLabel("Bind to network interface / VPN:"), 3, 0)
         pl.addWidget(self.line("bind_interface", placeholder="empty = any; e.g. 10.8.0.2 or VPN adapter name"), 3, 1)
+        pl.addWidget(self.chk("vpn_kill_switch", "VPN kill switch: stop all transfers when this interface/VPN goes away"),
+                     4, 0, 1, 2)
         lay.addWidget(grp)
 
         grp = QGroupBox("Proxy Server")
@@ -1948,6 +1977,7 @@ class STorrentClient(QMainWindow):
         self._was_downloading = False
         self._done_dialog = None
         self._last_clip = ""
+        self.vpn_down = False
 
         self.ses = self.create_session()
         self.init_menu()
@@ -1958,6 +1988,7 @@ class STorrentClient(QMainWindow):
         self.apply_theme()
         self.restore_saved_torrents()
         self.check_cap_period(startup=True)
+        self.check_vpn()                          # VPN already down at start: stop before anything leaks
 
         self.ipc = ipc_server
         self.ipc.newConnection.connect(self.on_ipc_connection)
@@ -2446,6 +2477,12 @@ class STorrentClient(QMainWindow):
                                    "Orange: only you can connect out - downloads still work, often slower. "
                                    "Turn on UPnP in Preferences > Connection or forward the port in your router.")
         self.statusBar().addPermanentWidget(self.port_label)
+        self.vpn_label = QLabel("  VPN DOWN - all transfers stopped  ")
+        self.vpn_label.setStyleSheet("background: #d9534f; color: white; font-weight: bold;")
+        self.vpn_label.setToolTip("The network interface / VPN set in Preferences > Connection is gone. "
+                                  "Transfers start again by themselves when it is back.")
+        self.vpn_label.hide()
+        self.statusBar().addPermanentWidget(self.vpn_label)
 
     def log(self, msg):
         if hasattr(self, "log_view"):
@@ -2939,6 +2976,7 @@ class STorrentClient(QMainWindow):
         self._menu_action(m, "Open Containing Folder", None, lambda: self.open_folder(h))
         self._menu_action(m, "Stream (buffer, then play)", None, self.play_largest_file)
         self._menu_action(m, "Convert for Phone / TV / MP3...", None, self.convert_largest_file)
+        self._menu_action(m, "Scan with Microsoft Defender", None, self.scan_selected)
         m.addSeparator()
         self._menu_action(m, "Start", None, lambda: self.set_state_selected(False))
         self._menu_action(m, "Force Start", None, lambda: self.set_state_selected(False, force=True))
@@ -3494,6 +3532,7 @@ class STorrentClient(QMainWindow):
             self.refresh(tick=True)
             if self._tick % 5 == 0:
                 self.watch_folder()
+                self.check_vpn()
             if self._tick % 30 == 0:
                 self.apply_rate_limits()
                 self.check_cap_period()
@@ -3510,6 +3549,48 @@ class STorrentClient(QMainWindow):
                 self.fetch_rss_feeds(silent=True)
         except Exception as e:
             self.log(f"Internal error: {e}")
+
+    def check_vpn(self, ifaces=None):
+        """VPN kill switch: pause the whole session while the bound interface is missing."""
+        want = self.config.get("bind_interface", "").strip()
+        active = bool(want) and self.config.get("vpn_kill_switch", True)
+        present = interface_present(want, local_interfaces() if ifaces is None else ifaces) if active else True
+        down = present is False
+        if down and not self.vpn_down:
+            self.vpn_down = True
+            self.ses.pause()
+            self.vpn_label.show()
+            self.log(f"VPN kill switch: '{want}' is gone - all transfers stopped")
+            self.notify("VPN is down", "All transfers are stopped until it is back.")
+        elif not down and self.vpn_down:
+            self.vpn_down = False
+            self.vpn_label.hide()
+            self.apply_session_settings()        # bind again to the interface
+            self.ses.resume()
+            self.log("VPN kill switch: interface is back - transfers resumed")
+
+    def scan_selected(self):
+        """Right-click > Scan with Microsoft Defender (any time, not only after completion)."""
+        if not IS_WIN or not defender_exe():
+            QMessageBox.information(self, "Scan", "Microsoft Defender was not found on this PC.")
+            return
+        for h in self.selected_handles():
+            s = h.status()
+            content = os.path.join(s.save_path, s.name) if s.name else s.save_path
+            if not os.path.exists(content):
+                self.log(f"Scan: nothing on disk yet for {s.name}")
+                continue
+            w = ScanWorker(s.name, content)
+
+            def done(name, result, w=w):
+                if w in self._workers:
+                    self._workers.remove(w)
+                self.log(f"Defender scan of {name}: {result}")
+                self.notify("Scan finished" if "THREAT" not in result else "Threat found", f"{name}: {result}")
+            w.done.connect(done)
+            self._workers.append(w)
+            self.log(f"Scanning {s.name} with Microsoft Defender...")
+            w.start()
 
     def process_alerts(self):
         for a in self.ses.pop_alerts():
