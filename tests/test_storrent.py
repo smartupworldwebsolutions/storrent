@@ -9,6 +9,8 @@ os.environ["STORRENT_DATA_DIR"] = tempfile.mkdtemp(prefix="storrent-test-")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import time  # noqa: E402
+import json  # noqa: E402
+import urllib.request  # noqa: E402
 import pytest  # noqa: E402
 import libtorrent as lt  # noqa: E402
 import storrent as st  # noqa: E402
@@ -366,3 +368,84 @@ def test_scan_menu_without_defender(win, monkeypatch):
     monkeypatch.setattr(st, "defender_exe", lambda: "")
     win.scan_selected()
     assert shown                                                  # tells the user instead of failing
+
+
+# ---------------------------------------------------------------- 2.2 remote control
+def test_password_and_basic_auth():
+    import base64
+    salt = "00" * 16
+    hsh = st.hash_password("secret1", salt)
+    good = "Basic " + base64.b64encode(b"admin:secret1").decode()
+    bad = "Basic " + base64.b64encode(b"admin:wrong").decode()
+    assert st.check_basic_auth(good, "admin", hsh, salt)
+    assert not st.check_basic_auth(bad, "admin", hsh, salt)
+    assert not st.check_basic_auth(good, "other", hsh, salt)
+    assert not st.check_basic_auth(good, "admin", "", "")          # no password set: nobody gets in
+    assert not st.check_basic_auth("Basic !!!", "admin", hsh, salt)
+
+
+def test_client_allowed():
+    assert st.client_allowed("127.0.0.1") and st.client_allowed("192.168.1.20") and st.client_allowed("10.0.0.5")
+    assert st.client_allowed("::ffff:192.168.1.20") and st.client_allowed("fe80::1%12")
+    assert not st.client_allowed("8.8.8.8") and st.client_allowed("8.8.8.8", lan_only=False)
+    assert not st.client_allowed("not-an-ip")
+
+
+def _http(url, method="GET", body=None, user="admin", pw="secret1", ctype="application/json"):
+    import base64
+    import urllib.error
+    req = urllib.request.Request(url, method=method, data=json.dumps(body).encode() if body is not None else None)
+    if user:
+        req.add_header("Authorization", "Basic " + base64.b64encode(f"{user}:{pw}".encode()).decode())
+    if body is not None:
+        req.add_header("Content-Type", ctype)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def test_webui_end_to_end(win):
+    salt = "11" * 16
+    win.config.update({"webui_enabled": True, "webui_port": 0, "webui_user": "admin",
+                       "webui_salt": salt, "webui_pass_hash": st.hash_password("secret1", salt)})
+    win.update_webui()
+    assert win.webui is not None
+    base = f"http://127.0.0.1:{win.webui.port}"
+    assert _http(base + "/", user=None)[0] == 401                  # login needed
+    assert _http(base + "/", pw="nope")[0] == 401
+    code, page = _http(base + "/")
+    assert code == 200 and b"STorrent Pro" in page
+    assert _http(base + "/api/add", "POST", {"url": MAGNET}, ctype="text/plain")[0] == 415   # forms from other sites
+    assert _http(base + "/api/add", "POST", {"url": MAGNET})[0] == 202
+    before = len(win.handles)
+    win.on_tick()                                                   # the window runs the command
+    assert len(win.handles) == before + 1
+    code, data = _http(base + "/api/torrents")
+    items = json.loads(data)["torrents"]
+    ih = "ab" * 20
+    assert code == 200 and any(t["hash"] == ih for t in items)
+    assert _http(base + "/api/action", "POST", {"hash": ih, "action": "stop"})[0] == 202
+    win.on_tick()
+    assert win.handle_by_ih[ih].status().flags & lt.torrent_flags.paused
+    assert _http(base + "/api/action", "POST", {"hash": "zz", "action": "remove"})[0] == 400
+    assert _http(base + "/api/action", "POST", {"hash": ih, "action": "remove"})[0] == 202
+    win.on_tick()
+    assert ih not in win.handle_by_ih
+    win.config["webui_enabled"] = False
+    win.update_webui()
+    assert win.webui is None
+
+
+def test_preferences_remote_password(win, monkeypatch):
+    monkeypatch.setattr(st.QMessageBox, "warning", lambda *a: None)
+    d = st.PreferencesDialog(win.config, win)
+    d.webui_new_pass.setText("abc")                                # too short: not saved
+    d.collect_values()
+    assert d.config.get("webui_pass_hash", "") == win.config.get("webui_pass_hash", "")
+    d.webui_new_pass.setText("longenough")
+    d.collect_values()
+    assert d.config["webui_pass_hash"] == st.hash_password("longenough", d.config["webui_salt"])
+    assert "longenough" not in json.dumps(d.config)                # never stored as plain text
+    d.reject()

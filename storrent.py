@@ -14,7 +14,16 @@ import datetime
 import subprocess
 import urllib.request
 import xml.etree.ElementTree as ET
+import base64
+import hashlib
+import hmac
+import ipaddress
+import queue
+import secrets
+import socket
+import threading
 from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import libtorrent as lt
 from PyQt6.QtWidgets import (
@@ -145,6 +154,9 @@ DEFAULTS = {
     "proxy_type": "(none)", "proxy_host": "", "proxy_port": 8080, "proxy_auth": False,
     "proxy_user": "", "proxy_pass": "", "proxy_hostnames": True, "proxy_p2p": True,
     "disable_leaks": False, "vpn_kill_switch": True,
+    # Remote control (web page for phone / other PC)
+    "webui_enabled": False, "webui_port": 8090, "webui_user": "admin", "webui_pass_hash": "",
+    "webui_salt": "", "webui_lan_only": True,
     # Bandwidth
     "max_ul_kbps": 0, "max_dl_kbps": 0, "max_connections": 500,
     "max_peers_per_torrent": 100, "upload_slots": 8,
@@ -1213,6 +1225,179 @@ class ConvertDialog(QDialog):
         super().closeEvent(e)
 
 
+# ----------------------------------------------------------------------------
+# Remote control (2.2): small web page + JSON API to control STorrent from a phone
+# ----------------------------------------------------------------------------
+WEBUI_ITERATIONS = 200_000
+
+
+def hash_password(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), WEBUI_ITERATIONS).hex()
+
+
+def check_basic_auth(header, user, pass_hash, salt):
+    """True if an HTTP 'Authorization: Basic ...' header matches the saved user and password hash."""
+    if not header or not pass_hash or not salt or not header.startswith("Basic "):
+        return False
+    try:
+        u, _, pw = base64.b64decode(header[6:]).decode("utf-8").partition(":")
+    except Exception:
+        return False
+    ok_user = hmac.compare_digest(u.encode(), (user or "").encode())
+    ok_pass = hmac.compare_digest(hash_password(pw, salt), pass_hash)
+    return ok_user and ok_pass
+
+
+def client_allowed(ip, lan_only=True):
+    """Home network (and this PC) only, unless the user allowed the internet."""
+    try:
+        a = ipaddress.ip_address(ip.split("%")[0])
+    except ValueError:
+        return False
+    if getattr(a, "ipv4_mapped", None):
+        a = a.ipv4_mapped
+    if a.is_loopback:
+        return True
+    return (a.is_private or a.is_link_local) if lan_only else True
+
+
+def lan_addresses():
+    out = []
+    try:
+        sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sk.connect(("192.0.2.1", 80))          # no packet is sent; only picks the LAN address
+        out.append(sk.getsockname()[0])
+        sk.close()
+    except Exception:
+        pass
+    return out or ["127.0.0.1"]
+
+
+WEBUI_PAGE = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>STorrent Pro remote</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--fg:#1d1f23;--mut:#6b7280;--acc:#0078d7;--bar:#e5e7eb}
+@media(prefers-color-scheme:dark){:root{--bg:#15171a;--card:#202327;--fg:#e8eaed;--mut:#9aa0a6;--bar:#33373c}}
+body{margin:0;font:15px system-ui,Segoe UI,sans-serif;background:var(--bg);color:var(--fg)}
+header{position:sticky;top:0;background:var(--acc);color:#fff;padding:10px 14px;display:flex;gap:10px;align-items:center}
+header b{flex:1}main{padding:10px;max-width:760px;margin:auto}
+form{display:flex;gap:6px;margin-bottom:10px}input{flex:1;padding:10px;border-radius:8px;border:1px solid var(--bar);
+background:var(--card);color:var(--fg)}button{padding:8px 12px;border:0;border-radius:8px;background:var(--acc);color:#fff;font-size:14px}
+button.g{background:var(--bar);color:var(--fg)}button.r{background:#d9534f}
+.c{background:var(--card);border-radius:10px;padding:10px 12px;margin-bottom:8px}
+.n{font-weight:600;word-break:break-all}.m{color:var(--mut);font-size:13px;margin:4px 0}
+.b{height:6px;background:var(--bar);border-radius:3px;overflow:hidden}.b i{display:block;height:100%;background:var(--acc)}
+.a{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+</style></head><body>
+<header><b>STorrent Pro</b><span id="sp"></span></header><main>
+<form id="f"><input id="u" placeholder="Paste a magnet link or .torrent URL" autocomplete="off"><button>Add</button></form>
+<div id="l">Loading...</div></main>
+<script>
+function fb(n){var u=['B','kB','MB','GB','TB'],i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(1)+' '+u[i]}
+function esc(s){return String(s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+function post(p,b){return fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}).then(function(){setTimeout(load,1200)})}
+function act(h,a){if(a.indexOf('remove')==0&&!confirm(a=='remove_data'?'Remove and DELETE the files?':'Remove from the list?'))return;post('/api/action',{hash:h,action:a})}
+function load(){fetch('/api/torrents').then(function(r){return r.json()}).then(function(d){
+document.getElementById('sp').textContent='\u2193 '+fb(d.dl)+'/s  \u2191 '+fb(d.ul)+'/s';
+var h='';d.torrents.forEach(function(t){h+='<div class="c"><div class="n">'+esc(t.name)+'</div><div class="m">'+esc(t.state)+
+' \u00b7 '+(t.progress*100).toFixed(1)+'% of '+fb(t.size)+' \u00b7 \u2193 '+fb(t.dl)+'/s \u2191 '+fb(t.ul)+'/s</div>'+
+'<div class="b"><i style="width:'+(t.progress*100)+'%"></i></div><div class="a">'+
+(t.paused?'<button onclick="act(\''+t.hash+'\',\'start\')">\u25b6 Start</button>':'<button class="g" onclick="act(\''+t.hash+'\',\'stop\')">\u25a0 Stop</button>')+
+'<button class="g" onclick="act(\''+t.hash+'\',\'remove\')">Remove</button><button class="r" onclick="act(\''+t.hash+'\',\'remove_data\')">Remove + files</button></div></div>'});
+document.getElementById('l').innerHTML=h||'<div class="c">No torrents.</div>'})}
+document.getElementById('f').onsubmit=function(e){e.preventDefault();var u=document.getElementById('u');if(u.value.trim()){post('/api/add',{url:u.value.trim()});u.value=''}};
+load();setInterval(load,2500);
+</script></body></html>"""
+
+
+class WebRemote:
+    """HTTP server on its own thread. It never touches libtorrent: it reads `snapshot` (written by the
+    window every second) and puts commands in `actions`, which the window runs on its own thread."""
+    def __init__(self, port, user, pass_hash, salt, lan_only=True, host=""):
+        self.user, self.pass_hash, self.salt, self.lan_only = user, pass_hash, salt, lan_only
+        self.snapshot = {"torrents": [], "dl": 0, "ul": 0, "version": APP_VERSION}
+        self.actions = queue.Queue()
+        remote = self
+
+        class Handler(BaseHTTPRequestHandler):
+            server_version = "STorrent"
+            sys_version = ""
+
+            def log_message(self, *a):
+                pass
+
+            def _send(self, code, body, ctype="application/json"):
+                data = body if isinstance(body, bytes) else body.encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", ctype + "; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Frame-Options", "DENY")
+                if code == 401:
+                    self.send_header("WWW-Authenticate", 'Basic realm="STorrent Pro", charset="UTF-8"')
+                self.end_headers()
+                self.wfile.write(data)
+
+            def _guard(self):
+                if not client_allowed(self.client_address[0], remote.lan_only):
+                    self._send(403, '{"error":"only allowed from your home network"}')
+                    return False
+                if not check_basic_auth(self.headers.get("Authorization", ""), remote.user,
+                                        remote.pass_hash, remote.salt):
+                    time.sleep(0.5)                       # slows down password guessing
+                    self._send(401, '{"error":"login needed"}')
+                    return False
+                return True
+
+            def do_GET(self):
+                if not self._guard():
+                    return
+                path = self.path.split("?")[0]
+                if path in ("/", "/index.html"):
+                    self._send(200, WEBUI_PAGE, "text/html")
+                elif path == "/api/torrents":
+                    self._send(200, json.dumps(remote.snapshot))
+                else:
+                    self._send(404, '{"error":"not found"}')
+
+            def do_POST(self):
+                if not self._guard():
+                    return
+                # JSON only: a web page on another site cannot send this without the browser asking first
+                if not self.headers.get("Content-Type", "").startswith("application/json"):
+                    self._send(415, '{"error":"send JSON"}')
+                    return
+                try:
+                    n = min(int(self.headers.get("Content-Length", "0")), 64 * 1024)
+                    body = json.loads(self.rfile.read(n) or b"{}")
+                except Exception:
+                    self._send(400, '{"error":"bad JSON"}')
+                    return
+                path = self.path.split("?")[0]
+                if path == "/api/add" and isinstance(body.get("url"), str) and body["url"].strip():
+                    remote.actions.put(("add", body["url"].strip()))
+                elif path == "/api/action" and body.get("action") in ("start", "stop", "remove", "remove_data") \
+                        and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", str(body.get("hash", ""))):
+                    remote.actions.put((body["action"], body["hash"]))
+                else:
+                    self._send(400, '{"error":"unknown request"}')
+                    return
+                self._send(202, '{"ok":true}')
+
+        self.httpd = ThreadingHTTPServer((host, int(port)), Handler)
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, name="webui", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        try:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+        except Exception:
+            pass
+
+
 class CreateTorrentWorker(QThread):
     done = pyqtSignal(str, str)   # (output path, error)
 
@@ -1462,7 +1647,7 @@ class CreateTorrentDialog(QDialog):
 
 class PreferencesDialog(QDialog):
     PAGES = ["General", "Privacy", "UI Settings", "Directories", "When Complete", "Connection", "Bandwidth",
-             "BitTorrent", "Transfer Cap", "Queueing", "Scheduler", "Label", "RSS Feeds"]
+             "BitTorrent", "Transfer Cap", "Queueing", "Scheduler", "Label", "RSS Feeds", "Remote Control"]
 
     def __init__(self, config, parent):
         super().__init__(parent)
@@ -1897,6 +2082,31 @@ class PreferencesDialog(QDialog):
         lay.addWidget(self.text_list("rss_filters"))
 
     # -- collect / apply ---------------------------------------------------
+    def page_remote_control(self):
+        lay = self.new_page()
+        grp = QGroupBox("Control STorrent from your phone or another PC")
+        gl = QVBoxLayout(grp)
+        gl.addWidget(self.chk("webui_enabled", "Turn on the remote control web page"))
+        form = QFormLayout()
+        form.addRow("Port:", self.spin("webui_port", 1024, 65535))
+        form.addRow("User name:", self.line("webui_user"))
+        self.webui_new_pass = QLineEdit()
+        self.webui_new_pass.setEchoMode(QLineEdit.EchoMode.Password)
+        self.webui_new_pass.setPlaceholderText("password is set - type to change it" if self.config.get("webui_pass_hash")
+                                               else "choose a password (at least 6 characters)")
+        form.addRow("Password:", self.webui_new_pass)
+        gl.addLayout(form)
+        gl.addWidget(self.chk("webui_lan_only", "Only allow devices on my home network (recommended)"))
+        port = self.config.get("webui_port", 8090)
+        urls = "  ".join(f"http://{ip}:{port}/" for ip in lan_addresses())
+        info = QLabel(f"On your phone (same Wi-Fi) open: <b>{urls}</b><br>"
+                      "You can see the list, add magnet links or .torrent URLs, and start, stop or remove torrents.")
+        info.setWordWrap(True)
+        info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        gl.addWidget(info)
+        lay.addWidget(grp)
+        lay.addStretch()
+
     def switch_page(self, index):
         self.pages.setCurrentIndex(index)
         item = self.nav_list.item(index)
@@ -1918,6 +2128,14 @@ class PreferencesDialog(QDialog):
             elif isinstance(w, QLineEdit):
                 self.config[key] = w.text() if key == "proxy_pass" else w.text().strip()
         self.config["scheduler_days"] = [i for i, c in enumerate(self.day_checks) if c.isChecked()]
+        pw = self.webui_new_pass.text()
+        if pw and len(pw) < 6:
+            QMessageBox.warning(self, "Remote Control", "The password must have at least 6 characters. It was not changed.")
+            self.webui_new_pass.clear()
+        elif pw:
+            salt = secrets.token_hex(16)
+            self.config["webui_salt"], self.config["webui_pass_hash"] = salt, hash_password(pw, salt)
+            self.webui_new_pass.clear()
 
     def apply_only(self):
         self.collect_values()
@@ -1989,6 +2207,8 @@ class STorrentClient(QMainWindow):
         self.restore_saved_torrents()
         self.check_cap_period(startup=True)
         self.check_vpn()                          # VPN already down at start: stop before anything leaks
+        self.webui = None
+        self.update_webui()
 
         self.ipc = ipc_server
         self.ipc.newConnection.connect(self.on_ipc_connection)
@@ -2229,6 +2449,7 @@ class STorrentClient(QMainWindow):
         self.check_cap_period()
         if not self.config.get("transfer_cap_enabled"):
             self.resume_cap_paused()
+        self.update_webui()
 
     # ------------------------------------------------------------------ UI
     def init_menu(self):
@@ -2825,8 +3046,8 @@ class STorrentClient(QMainWindow):
         return hs[0] if hs else None
 
     # ------------------------------------------------------------------ actions
-    def set_state_selected(self, pause=True, force=False):
-        for h in self.selected_handles():
+    def set_state_selected(self, pause=True, force=False, hs=None):
+        for h in (self.selected_handles() if hs is None else hs):
             ih = ih_of(h)
             if pause:
                 h.unset_flags(lt.torrent_flags.auto_managed)
@@ -2868,11 +3089,11 @@ class STorrentClient(QMainWindow):
                 pass
         self.refresh()
 
-    def remove_selected(self, delete_data=False):
-        hs = self.selected_handles()
+    def remove_selected(self, delete_data=False, hs=None, confirm=True):
+        hs = self.selected_handles() if hs is None else hs
         if not hs:
             return
-        if self.config.get("confirm_delete_torrent", True) or delete_data:
+        if confirm and (self.config.get("confirm_delete_torrent", True) or delete_data):
             what = f"{len(hs)} torrents" if len(hs) > 1 else f"'{hs[0].status().name}'"
             msg = (f"Delete {what} AND all downloaded files from disk?" if delete_data
                    else f"Remove {what} from the list? (files stay on disk)")
@@ -3530,6 +3751,9 @@ class STorrentClient(QMainWindow):
         try:
             self.process_alerts()
             self.refresh(tick=True)
+            if self.webui is not None:
+                self.run_web_actions()
+                self.webui.snapshot = self.web_snapshot()
             if self._tick % 5 == 0:
                 self.watch_folder()
                 self.check_vpn()
@@ -3568,6 +3792,76 @@ class STorrentClient(QMainWindow):
             self.apply_session_settings()        # bind again to the interface
             self.ses.resume()
             self.log("VPN kill switch: interface is back - transfers resumed")
+
+    # ------------------------------------------------------------------ remote control
+    def update_webui(self):
+        """Start, restart or stop the remote control server to match the settings."""
+        c = self.config
+        want = (c.get("webui_port"), c.get("webui_user"), c.get("webui_pass_hash"), c.get("webui_lan_only")) \
+            if c.get("webui_enabled") else None
+        if want == getattr(self, "_webui_conf", None) and (self.webui is not None) == (want is not None):
+            return
+        if self.webui is not None:
+            self.webui.stop()
+            self.webui = None
+        self._webui_conf = want
+        if want is None:
+            return
+        if not c.get("webui_pass_hash"):
+            self.log("Remote control: set a password in Preferences > Remote Control first")
+        try:
+            self.webui = WebRemote(c.get("webui_port", 8090), c.get("webui_user", "admin"), c.get("webui_pass_hash", ""),
+                                   c.get("webui_salt", ""), c.get("webui_lan_only", True))
+            self.webui.snapshot = self.web_snapshot()
+            self.log(f"Remote control on: " + ", ".join(f"http://{ip}:{self.webui.port}/" for ip in lan_addresses()))
+        except OSError as e:
+            self.log(f"Remote control could not start on port {c.get('webui_port')}: {e}")
+
+    def web_snapshot(self):
+        out, dl, ul = [], 0, 0
+        for h in list(self.handles):
+            try:
+                if not h.is_valid():
+                    continue
+                s = h.status()
+                paused = bool(s.flags & lt.torrent_flags.paused)
+                state = "Stopped" if paused and not (s.flags & lt.torrent_flags.auto_managed) else \
+                    ("Queued" if paused else STATES[int(s.state)] if int(s.state) < len(STATES) else "Active")
+                if error_text(s):
+                    state = "Error"
+                out.append({"hash": ih_of(h), "name": s.name or ih_of(h), "progress": round(s.progress, 4),
+                            "size": s.total_wanted, "dl": s.download_payload_rate, "ul": s.upload_payload_rate,
+                            "state": state, "paused": paused})
+                dl += s.download_payload_rate
+                ul += s.upload_payload_rate
+            except Exception:
+                continue
+        return {"torrents": out, "dl": dl, "ul": ul, "version": APP_VERSION}
+
+    def run_web_actions(self):
+        while True:
+            try:
+                action, arg = self.webui.actions.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                if action == "add":
+                    if arg.startswith("magnet:"):
+                        self.add_magnet_link(arg, interactive=False)
+                    elif arg.lower().startswith(("http://", "https://")):
+                        self.add_from_url(arg, interactive=False)
+                    self.log("Remote control: added a torrent")
+                    continue
+                h = self.handle_by_ih.get(arg)
+                if h is None:
+                    continue
+                if action in ("start", "stop"):
+                    self.set_state_selected(pause=action == "stop", hs=[h])
+                else:
+                    self.remove_selected(action == "remove_data", hs=[h], confirm=False)
+                self.log(f"Remote control: {action} {h.status().name if h.is_valid() else arg}")
+            except Exception as e:
+                self.log(f"Remote control error: {e}")
 
     def scan_selected(self):
         """Right-click > Scan with Microsoft Defender (any time, not only after completion)."""
@@ -4015,6 +4309,9 @@ class STorrentClient(QMainWindow):
             return
         self._shutting_down = True
         self.timer.stop()
+        if getattr(self, "webui", None) is not None:
+            self.webui.stop()
+            self.webui = None
         for pw in getattr(self, "players", []):
             try:
                 pw.close()
