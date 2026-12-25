@@ -8,7 +8,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ["STORRENT_DATA_DIR"] = tempfile.mkdtemp(prefix="storrent-test-")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import time  # noqa: E402
 import pytest  # noqa: E402
+import libtorrent as lt  # noqa: E402
 import storrent as st  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 from PyQt6.QtNetwork import QLocalServer  # noqa: E402
@@ -144,3 +146,64 @@ def test_remove(win):
     win.select_all()
     win.remove_selected(False)
     assert win.handles == [] and win.table.rowCount() == 0
+
+
+# ---------------------------------------------------------------- 2.2 streaming
+def test_stream_buffer_target():
+    assert st.stream_buffer_target(1000) == 1000                        # small file: all of it
+    assert st.stream_buffer_target(100 * 1024 ** 2) == st.STREAM_MIN_BUFFER
+    assert st.stream_buffer_target(500 * 1024 ** 2) == int(500 * 1024 ** 2 * 0.02)
+    assert st.stream_buffer_target(10 * 1024 ** 3) == st.STREAM_MAX_BUFFER
+
+
+def test_stream_piece_plan_and_status():
+    # file starts inside piece 2 (piece = 100 bytes), 1000 bytes long -> pieces 2..12
+    head, tail = st.stream_piece_plan(250, 1000, 100, 300)
+    assert head == [2, 3, 4, 5] and tail == [11, 12]
+    have = {2, 3, 12}
+    frac, ready = st.stream_buffer_status(lambda p: p in have, head, tail)
+    assert not ready and abs(frac - 3 / 6) < 1e-9
+    have = {2, 4, 5, 11, 12}                        # gap at 3: head not contiguous
+    assert st.stream_buffer_status(lambda p: p in have, head, tail)[0] == 3 / 6
+    have = set(range(2, 13))
+    assert st.stream_buffer_status(lambda p: p in have, head, tail) == (1.0, True)
+    # tiny file in one piece: no separate tail
+    assert st.stream_piece_plan(0, 50, 100, 50) == ([0], [])
+
+
+def make_local_torrent(size=3 * 1024 * 1024, name="clip.mp4"):
+    """A real torrent whose data already exists on disk. Returns (torrent_path, data_dir)."""
+    data_dir = tempfile.mkdtemp(prefix="storrent-data-")
+    with open(os.path.join(data_dir, name), "wb") as f:
+        f.write(os.urandom(size))
+    fs = lt.file_storage()
+    lt.add_files(fs, os.path.join(data_dir, name))
+    ct = lt.create_torrent(fs, 256 * 1024)
+    lt.set_piece_hashes(ct, data_dir)
+    tpath = os.path.join(tempfile.mkdtemp(prefix="storrent-t-"), name + ".torrent")
+    with open(tpath, "wb") as f:
+        f.write(lt.bencode(ct.generate()))
+    return tpath, data_dir
+
+
+def wait_for(cond, seconds=15):
+    app = QApplication.instance()
+    end = time.time() + seconds
+    while time.time() < end:
+        app.processEvents()
+        if cond():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def test_stream_dialog_plays_when_buffered(win, monkeypatch):
+    played = []
+    monkeypatch.setattr(win, "open_media_path", lambda p: played.append(p))
+    tpath, data_dir = make_local_torrent()
+    h = win.add_torrent_file(tpath, interactive=False, save_dir=data_dir)
+    assert h is not None
+    assert wait_for(lambda: h.status().state == lt.torrent_status.seeding or h.status().progress >= 1.0)
+    dlg = st.StreamDialog(win, h, 0)
+    assert wait_for(lambda: played, 10)
+    assert played[0].endswith("clip.mp4") and not dlg.isVisible()

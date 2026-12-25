@@ -663,6 +663,149 @@ class ScanWorker(QThread):
             self.done.emit(self.name, f"scan failed: {e}")
 
 
+# ----------------------------------------------------------------------------
+# Streaming (2.2): buffer the start (and the last pieces) of a file, then play it
+# ----------------------------------------------------------------------------
+STREAM_MIN_BUFFER = 5 * 1024 * 1024
+STREAM_MAX_BUFFER = 20 * 1024 * 1024
+
+
+def stream_buffer_target(size):
+    """How many bytes from the start of a file must be ready before playing: about 2%, 5-20 MB."""
+    return max(0, min(size, max(STREAM_MIN_BUFFER, min(STREAM_MAX_BUFFER, int(size * 0.02)))))
+
+
+def stream_piece_plan(offset, size, piece_len, target):
+    """Pieces needed to start playing a file. Returns (head_pieces, tail_pieces).
+    head = pieces covering the first `target` bytes, tail = the last 2 pieces of the file
+    (MP4/MKV players read the index at the end before playing)."""
+    if size <= 0 or piece_len <= 0:
+        return [], []
+    first = offset // piece_len
+    last = (offset + size - 1) // piece_len
+    head_end = min(last, (offset + max(target, 1) - 1) // piece_len)
+    head = list(range(first, head_end + 1))
+    tail = [p for p in sorted({max(first, last - 1), last}) if p > head_end]
+    return head, tail
+
+
+def stream_buffer_status(have, head, tail):
+    """have(piece) -> bool. Returns (fraction 0..1, ready). The head counts only while it is contiguous."""
+    need = len(head) + len(tail)
+    if need == 0:
+        return 1.0, True
+    contiguous = 0
+    for p in head:
+        if not have(p):
+            break
+        contiguous += 1
+    tail_done = sum(1 for p in tail if have(p))
+    done = contiguous + tail_done
+    return done / need, done == need
+
+
+def pick_stream_file(fs):
+    """Index of the largest media file (or the largest file) in a file_storage."""
+    idxs = list(range(fs.num_files()))
+    if not idxs:
+        return None
+    media = [i for i in idxs if fs.file_path(i).lower().replace(INCOMPLETE_EXT, "").endswith(MEDIA_EXTS)]
+    return max(media or idxs, key=lambda i: fs.file_size(i))
+
+
+class StreamDialog(QDialog):
+    """Shows a buffer bar while the start of a file downloads, then plays it."""
+    def __init__(self, client, h, idx=None):
+        super().__init__(client)
+        self.client, self.h, self.idx = client, h, idx
+        self.head, self.tail, self.prepared = [], [], False
+        self.setWindowTitle("Stream - buffering")
+        self.setMinimumWidth(460)
+        lay = QVBoxLayout(self)
+        self.lbl = QLabel("Getting torrent info...")
+        self.lbl.setWordWrap(True)
+        lay.addWidget(self.lbl)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        lay.addWidget(self.bar)
+        self.info = QLabel("")
+        lay.addWidget(self.info)
+        row = QHBoxLayout()
+        row.addStretch()
+        self.btn_now = QPushButton("Play now")
+        self.btn_now.setToolTip("Start playing before the buffer is full (may stutter)")
+        self.btn_now.clicked.connect(self.play_now)
+        row.addWidget(self.btn_now)
+        bc = QPushButton("Cancel")
+        bc.clicked.connect(self.reject)
+        row.addWidget(bc)
+        lay.addLayout(row)
+        st = h.status()
+        if st.flags & lt.torrent_flags.paused:
+            h.unset_flags(lt.torrent_flags.auto_managed)
+            h.resume()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.check)
+        self.timer.start(500)
+        self.check()
+
+    def prepare(self):
+        h = self.h
+        ti = h.torrent_file()
+        fs = ti.files()
+        if self.idx is None:
+            self.idx = pick_stream_file(fs)
+        if self.idx is None:
+            return False
+        h.set_flags(lt.torrent_flags.sequential_download)
+        prios = h.file_priorities()
+        if self.idx < len(prios) and prios[self.idx] < 7:
+            prios[self.idx] = 7
+            h.prioritize_files(prios)
+        size = fs.file_size(self.idx)
+        self.size = size
+        self.name = os.path.basename(fs.file_path(self.idx)).replace(INCOMPLETE_EXT, "")
+        self.head, self.tail = stream_piece_plan(fs.file_offset(self.idx), size, ti.piece_length(),
+                                                 stream_buffer_target(size))
+        for n, p in enumerate(self.head + self.tail):
+            try:
+                h.set_piece_deadline(p, 1000 + n * 200)     # ask peers for these pieces first
+            except Exception:
+                pass
+        self.prepared = True
+        return True
+
+    def check(self):
+        try:
+            if not self.h.is_valid():
+                self.reject()
+                return
+            if not self.prepared:
+                if not self.h.has_metadata() or not self.prepare():
+                    return
+            frac, ready = stream_buffer_status(self.h.have_piece, self.head, self.tail)
+            self.bar.setValue(int(frac * 1000))
+            self.lbl.setText(f"Buffering <b>{self.name}</b> ({fmt_bytes(self.size)})")
+            s = self.h.status()
+            self.info.setText(f"{frac * 100:.0f}% of the buffer  ·  {fmt_speed(s.download_payload_rate)}  ·  "
+                              f"{s.num_peers} peers")
+            if ready:
+                self.play_now()
+        except Exception as e:
+            self.client.log(f"Stream error: {e}")
+
+    def play_now(self):
+        if not self.prepared:
+            return
+        self.timer.stop()
+        self.accept()
+        self.client.play_path_now(self.h, self.idx)
+
+    def reject(self):
+        self.timer.stop()
+        super().reject()
+
+
 class CreateTorrentWorker(QThread):
     done = pyqtSignal(str, str)   # (output path, error)
 
@@ -1734,6 +1877,7 @@ class STorrentClient(QMainWindow):
                 ("Remove + Data", lambda: self.remove_selected(True), "Remove and delete files"),
                 ("▶ Start", lambda: self.set_state_selected(False), "Start selected"),
                 ("■ Stop", lambda: self.set_state_selected(True), "Stop selected (stays in the list, press Start to resume)"),
+                ("⏵ Stream", self.play_largest_file, "Stream: buffer the biggest video/audio file, then play it while it downloads"),
                 ("▲", lambda: self.move_queue("up"), "Higher priority: move up the queue (Ctrl+Up)"),
                 ("▼", lambda: self.move_queue("down"), "Lower priority: move down the queue (Ctrl+Down)")):
             b = QPushButton(text)
@@ -1845,7 +1989,7 @@ class STorrentClient(QMainWindow):
         pl = QVBoxLayout(play)
         pl.addWidget(QLabel("Double-click a media file in the 'Files' tab, or use the button below. "
                             "Sequential mode downloads the file from start to end so it can play early."))
-        b = QPushButton("▶ Enable Sequential Mode && Play Largest Media File")
+        b = QPushButton("⏵ Stream the Largest Media File")
         b.setFixedWidth(360)
         b.clicked.connect(self.play_largest_file)
         pl.addWidget(b)
@@ -2410,6 +2554,7 @@ class STorrentClient(QMainWindow):
         h = hs[0]
         m = QMenu(self)
         self._menu_action(m, "Open Containing Folder", None, lambda: self.open_folder(h))
+        self._menu_action(m, "Stream (buffer, then play)", None, self.play_largest_file)
         m.addSeparator()
         self._menu_action(m, "Start", None, lambda: self.set_state_selected(False))
         self._menu_action(m, "Force Start", None, lambda: self.set_state_selected(False, force=True))
@@ -2658,7 +2803,7 @@ class STorrentClient(QMainWindow):
     # ------------------------------------------------------------------ files / playback
     def show_file_context_menu(self, pos):
         m = QMenu(self)
-        self._menu_action(m, "Play / Stream File", None, self.play_selected_file)
+        self._menu_action(m, "Stream / Play File", None, self.play_selected_file)
         self._menu_action(m, "Open Containing Folder", None, self.open_selected_file_folder)
         m.addSeparator()
         self._menu_action(m, "Don't Download (Skip)", None, lambda: self.set_file_priority(0))
@@ -2673,22 +2818,31 @@ class STorrentClient(QMainWindow):
     def _file_path(self, h, idx):
         return os.path.join(h.status().save_path, h.torrent_file().files().file_path(idx))
 
-    def _open_media(self, h, idx):
-        h.set_flags(lt.torrent_flags.sequential_download)
-        prios = h.file_priorities()
-        if prios[idx] < 7:
-            prios[idx] = 7
-            h.prioritize_files(prios)
+    def _open_media(self, h, idx=None):
+        """Stream a file: if it is already complete play it now, else show the buffer bar first."""
+        if idx is not None and h.has_metadata():
+            try:
+                if h.file_progress()[idx] >= h.torrent_file().files().file_size(idx):
+                    self.play_path_now(h, idx)
+                    return
+            except Exception:
+                pass
+        dlg = StreamDialog(self, h, idx)
+        self._stream_dialog = dlg
+        dlg.show()
+
+    def play_path_now(self, h, idx):
         path = self._file_path(h, idx)
         if path.endswith(INCOMPLETE_EXT):
             self.strip_incomplete_ext(h, idx)
             path = path[:-len(INCOMPLETE_EXT)]
-        if os.path.exists(path):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-        else:
-            QMessageBox.information(self, "Buffering",
-                                    "Sequential streaming is on and this file is first in line. "
-                                    "Try again in a few seconds once some data has arrived.")
+        if not os.path.exists(path):
+            QMessageBox.information(self, "Stream", "No data has arrived for this file yet. Try again in a moment.")
+            return
+        self.open_media_path(path)
+
+    def open_media_path(self, path):
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
     def play_selected_file(self):
         h = self.get_selected_handle()
@@ -2704,14 +2858,10 @@ class STorrentClient(QMainWindow):
 
     def play_largest_file(self):
         h = self.get_selected_handle()
-        if not h or not h.has_metadata():
-            QMessageBox.information(self, "Playback", "Select a torrent (with metadata) first.")
+        if not h:
+            QMessageBox.information(self, "Stream", "Select a torrent first.")
             return
-        fs = h.torrent_file().files()
-        idxs = list(range(fs.num_files()))
-        media = [i for i in idxs if fs.file_path(i).lower().replace(INCOMPLETE_EXT, "").endswith(MEDIA_EXTS)]
-        best = max(media or idxs, key=lambda i: fs.file_size(i))
-        self._open_media(h, best)
+        self._open_media(h, pick_stream_file(h.torrent_file().files()) if h.has_metadata() else None)
 
     def set_file_priority(self, level):
         h = self.get_selected_handle()
