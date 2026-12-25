@@ -449,3 +449,42 @@ def test_preferences_remote_password(win, monkeypatch):
     assert d.config["webui_pass_hash"] == st.hash_password("longenough", d.config["webui_salt"])
     assert "longenough" not in json.dumps(d.config)                # never stored as plain text
     d.reject()
+
+
+# ---------------------------------------------------------------- 2.2 bandwidth priority
+def test_split_limit_weights():
+    out = st.split_limit(600_000, {"hi": (3, 10**9), "mid": (2, 10**9), "lo": (1, 10**9)})
+    assert out == {"hi": 300_000, "mid": 200_000, "lo": 100_000}
+    assert st.split_limit(0, {"a": (3, 0)}) == {} and st.split_limit(1000, {}) == {}
+
+
+def test_split_limit_gives_unused_share_away():
+    # "hi" only manages 10 kB/s: it keeps 15 kB/s, the rest goes to the others by weight
+    out = st.split_limit(600_000, {"hi": (3, 10_000), "mid": (2, 10**9), "lo": (1, 10**9)})
+    assert out["hi"] == 15_000
+    assert out["mid"] == int(585_000 * 2 / 3) and out["lo"] == int(585_000 / 3)
+    assert sum(out.values()) <= 600_000 + 2
+
+
+def test_bandwidth_priority_applies_only_with_limit(win):
+    win.add_magnet_link(MAGNET, interactive=False)
+    win.add_magnet_link(MAGNET2, interactive=False)
+    h1, h2 = win.handle_by_ih["ab" * 20], win.handle_by_ih["cd" * 20]
+    win.set_bandwidth_priority([h1], "High")
+    assert win.bw_managed == set()                                  # no global limit: nothing changes
+    started = lambda: all(not (h.status().flags & lt.torrent_flags.paused) for h in (h1, h2))  # noqa: E731
+    assert wait_for(started, 10)                                    # queued -> started by libtorrent
+    win.config["max_dl_kbps"] = 500
+    win.allocate_bandwidth()
+    assert win.bw_managed == {"ab" * 20, "cd" * 20}
+    assert h1.download_limit() > 0 and h2.download_limit() > 0
+    win.config["max_dl_kbps"] = 0
+    win.allocate_bandwidth()
+    assert win.bw_managed == set() and h1.download_limit() <= 0     # limits handed back
+    win.refresh(tick=True)
+    col = [win.table.item(r, 12).text() for r in range(win.table.rowCount())]
+    assert "High" in col and "Normal" in col
+    win.table.setFocus()
+    win.select_all()
+    win.remove_selected(False)
+    assert not win.torrent_bandwidth

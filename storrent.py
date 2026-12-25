@@ -178,7 +178,9 @@ DEFAULTS = {
     # Internal state
     "torrent_labels": {}, "finished_hashes": [], "goal_done": [], "stored_torrents": {},
     "rss_seen": [], "recent_folders": [], "table_header_state": "",
+    "torrent_bandwidth": {}, "user_limits": {},
 }
+BANDWIDTH_WEIGHTS = {"High": 3, "Normal": 2, "Low": 1}
 WHEN_DONE_ACTIONS = ["Nothing", "Exit STorrent", "Sleep", "Hibernate", "Shut down"]
 MAX_HTTP_BYTES = 20 * 1024 * 1024     # biggest RSS feed / .torrent file we download
 
@@ -349,6 +351,32 @@ def interface_present(wanted, ifaces):
         if name.lower() == w or w in (ip.lower() for ip in ips):
             return True
     return False
+
+
+def split_limit(total, items, min_share=8 * 1024):
+    """Share a global speed limit (bytes/s) by weight. items = {key: (weight, current_rate)}.
+    A torrent that uses less than half of its share keeps only a bit more than it uses, and the rest
+    goes to the others, so no bandwidth is wasted. Returns {key: limit}."""
+    if total <= 0 or not items:
+        return {}
+    pool, out, remaining = dict(items), {}, float(total)
+    while pool:
+        wsum = sum(w for w, _ in pool.values()) or 1
+        slow = None
+        for k, (w, rate) in pool.items():
+            share = remaining * w / wsum
+            if rate < share / 2:
+                slow = k, max(min_share, min(int(rate * 1.5), int(share)))
+                break
+        if slow is None:
+            for k, (w, _) in pool.items():
+                out[k] = max(min_share, int(remaining * w / wsum))
+            break
+        k, lim = slow
+        out[k] = lim
+        remaining = max(0.0, remaining - lim)
+        del pool[k]
+    return out
 
 
 def readonly_item(text=""):
@@ -2177,6 +2205,9 @@ class STorrentClient(QMainWindow):
         self.stored_torrents = dict(self.config.get("stored_torrents", {}))
         self.rss_seen = list(self.config.get("rss_seen", []))
         self.first_last = set(self.config.get("first_last", []))
+        self.torrent_bandwidth = dict(self.config.get("torrent_bandwidth", {}))
+        self.user_limits = dict(self.config.get("user_limits", {}))
+        self.bw_managed = set()
         self.current_filter = ("status", "All")
         self.search_query = ""
         self.session_dl = 0
@@ -2277,6 +2308,8 @@ class STorrentClient(QMainWindow):
         self.config["stored_torrents"] = self.stored_torrents
         self.config["rss_seen"] = self.rss_seen[-3000:]
         self.config["first_last"] = sorted(ih for ih in self.first_last if ih in self.handle_by_ih)
+        self.config["torrent_bandwidth"] = {k: v for k, v in self.torrent_bandwidth.items() if k in self.handle_by_ih}
+        self.config["user_limits"] = {k: v for k, v in self.user_limits.items() if k in self.handle_by_ih}
         if hasattr(self, "table"):
             self.config["table_header_state"] = bytes(self.table.horizontalHeader().saveState().toBase64()).decode("ascii")
         try:
@@ -2566,7 +2599,7 @@ class STorrentClient(QMainWindow):
 
         v_split = QSplitter(Qt.Orientation.Vertical)
         cols = ["#", "Name", "Size", "Done", "Status", "Seeds", "Peers", "Down Speed",
-                "Up Speed", "ETA", "Ratio", "Label"]
+                "Up Speed", "ETA", "Ratio", "Label", "Bandwidth"]
         self.table = QTableWidget(0, len(cols))
         self.table.setHorizontalHeaderLabels(cols)
         self.table.verticalHeader().setVisible(False)
@@ -3115,6 +3148,9 @@ class STorrentClient(QMainWindow):
             except OSError:
                 pass
             self.first_last.discard(ih)
+            self.torrent_bandwidth.pop(ih, None)
+            self.user_limits.pop(ih, None)
+            self.bw_managed.discard(ih)
             flag = getattr(lt.session, "delete_files", None) or getattr(lt.options_t, "delete_files", 1)
             self.ses.remove_torrent(h, int(flag) if delete_data else 0)
             self.log(f"Removed{' with data' if delete_data else ''}: {name}")
@@ -3155,7 +3191,12 @@ class STorrentClient(QMainWindow):
         for h in hs:
             h.set_download_limit(d * 1024 if d else -1)
             h.set_upload_limit(u * 1024 if u else -1)
+            if d or u:
+                self.user_limits[ih_of(h)] = [d * 1024, u * 1024]
+            else:
+                self.user_limits.pop(ih_of(h), None)
             request_resume(h)
+        self.save_config()
 
     def reannounce_selected(self):
         for h in self.selected_handles():
@@ -3216,6 +3257,14 @@ class STorrentClient(QMainWindow):
             self._menu_action(lm, lbl, None, lambda _=False, l=lbl: self.assign_label(hs, l))
         lm.addSeparator()
         self._menu_action(lm, "New Label...", None, lambda: self.create_and_assign_label(hs))
+        bm = m.addMenu("Bandwidth Priority")
+        cur = {self.torrent_bandwidth.get(ih_of(x), "Normal") for x in hs}
+        for lvl in ("High", "Normal", "Low"):
+            a = self._menu_action(bm, lvl, None, lambda _=False, v=lvl: self.set_bandwidth_priority(hs, v))
+            a.setCheckable(True)
+            a.setChecked(cur == {lvl})
+        bm.addSeparator()
+        bm.addAction("Shares the speed limit 3 : 2 : 1 when a limit is on").setEnabled(False)
         self._menu_action(m, "Bandwidth Limits...", None, self.set_limits_selected)
         self._menu_action(m, "Move Data To...", None, self.move_data_selected)
         m.addSeparator()
@@ -3757,6 +3806,7 @@ class STorrentClient(QMainWindow):
             if self._tick % 5 == 0:
                 self.watch_folder()
                 self.check_vpn()
+                self.allocate_bandwidth()
             if self._tick % 30 == 0:
                 self.apply_rate_limits()
                 self.check_cap_period()
@@ -3792,6 +3842,62 @@ class STorrentClient(QMainWindow):
             self.apply_session_settings()        # bind again to the interface
             self.ses.resume()
             self.log("VPN kill switch: interface is back - transfers resumed")
+
+    # ------------------------------------------------------------------ bandwidth priority
+    def set_bandwidth_priority(self, hs, level):
+        for h in hs:
+            if level == "Normal":
+                self.torrent_bandwidth.pop(ih_of(h), None)
+            else:
+                self.torrent_bandwidth[ih_of(h)] = level
+        self.save_config()
+        self.allocate_bandwidth()
+        self.refresh()
+
+    def current_global_limits(self):
+        c = self.config
+        if self.alt_speed_manual or self.schedule_active():
+            return int(c.get("scheduler_dl_kbps", 500)) * 1024, int(c.get("scheduler_ul_kbps", 100)) * 1024
+        return int(c.get("max_dl_kbps", 0)) * 1024, int(c.get("max_ul_kbps", 0)) * 1024
+
+    def allocate_bandwidth(self):
+        """High/Normal/Low: only while a global limit is on and some torrent is not Normal."""
+        g_dl, g_ul = self.current_global_limits()
+        down, up = {}, {}
+        hmap = {}
+        if self.torrent_bandwidth and (g_dl or g_ul):
+            for h in self.handles:
+                try:
+                    if not h.is_valid():
+                        continue
+                    s = h.status()
+                    if s.flags & lt.torrent_flags.paused:
+                        continue
+                    ih = ih_of(h)
+                    hmap[ih] = h
+                    w = BANDWIDTH_WEIGHTS.get(self.torrent_bandwidth.get(ih, "Normal"), 2)
+                    if not (s.progress >= 1.0 or s.is_seeding):
+                        down[ih] = (w, s.download_payload_rate)
+                    up[ih] = (w, s.upload_payload_rate)
+                except Exception:
+                    continue
+        dl_lim = split_limit(g_dl, down) if len(down) > 1 else {}
+        ul_lim = split_limit(g_ul, up) if len(up) > 1 else {}
+        managed = set(dl_lim) | set(ul_lim)
+        for ih in self.bw_managed - managed:             # back to the user's own limits
+            h = self.handle_by_ih.get(ih)
+            if h is not None and h.is_valid():
+                ud, uu = self.user_limits.get(ih, [0, 0])
+                h.set_download_limit(ud or -1)
+                h.set_upload_limit(uu or -1)
+        for ih in managed:
+            h = hmap[ih]
+            ud, uu = self.user_limits.get(ih, [0, 0])
+            if ih in dl_lim:
+                h.set_download_limit(min(dl_lim[ih], ud) if ud else dl_lim[ih])
+            if ih in ul_lim:
+                h.set_upload_limit(min(ul_lim[ih], uu) if uu else ul_lim[ih])
+        self.bw_managed = managed
 
     # ------------------------------------------------------------------ remote control
     def update_webui(self):
@@ -4197,6 +4303,7 @@ class STorrentClient(QMainWindow):
             set_cell(self.table, row, 9, "" if paused else fmt_eta(s.total_wanted - s.total_wanted_done, s.download_rate))
             set_cell(self.table, row, 10, f"{share_ratio(s):.3f}")
             set_cell(self.table, row, 11, lbl)
+            set_cell(self.table, row, 12, self.torrent_bandwidth.get(ih, "Normal"))
 
         # keep selection on the same torrents after re-ordering
         sm = self.table.selectionModel()
