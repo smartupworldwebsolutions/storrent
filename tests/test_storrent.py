@@ -488,3 +488,31 @@ def test_bandwidth_priority_applies_only_with_limit(win):
     win.select_all()
     win.remove_selected(False)
     assert not win.torrent_bandwidth
+
+
+# ---------------------------------------------------------------- 2.2 peer country
+def _builder():
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "build_country_db.py")
+    spec = importlib.util.spec_from_file_location("build_country_db", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_country_db_build_and_lookup():
+    rows = [("0.0.0.0", "0.255.255.255", "ZZ"), ("1.0.0.0", "1.0.0.255", "AU"), ("1.0.1.0", "1.0.3.255", "CN"),
+            ("1.0.4.0", "1.0.7.255", "CN"), ("8.8.8.0", "8.8.8.255", "US"),
+            ("2001:4860::", "2001:4860:ffff:ffff:ffff:ffff:ffff:ffff", "US"), ("2a00:1450::", "2a00:1450:ffff::", "IE")]
+    db = st.CountryDB(_builder().build(rows))
+    assert db.lookup("1.0.0.9") == "AU" and db.lookup("1.0.5.1") == "CN" and db.lookup("8.8.8.8") == "US"
+    assert db.lookup("0.1.2.3") == "" and db.lookup("1.0.8.1") == "" and db.lookup("9.9.9.9") == ""  # ZZ + gaps
+    assert db.lookup("::ffff:8.8.8.8") == "US" and db.lookup("2001:4860:4860::8888") == "US"
+    assert db.lookup("2a00:1450:4001::1") == "IE" and db.lookup("nonsense") == ""
+    assert len(db.v4) == 6                          # the two CN ranges were merged
+
+
+def test_country_of_real_file_if_present():
+    if not os.path.exists(st.resource_path("countries.bin")):
+        pytest.skip("countries.bin is built by the GitHub build")
+    assert st.country_of("8.8.8.8") == "US" and st.country_of("192.168.1.1") == ""

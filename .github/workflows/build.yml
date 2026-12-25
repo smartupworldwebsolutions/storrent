@@ -21,14 +21,29 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt pyinstaller pytest
+      - name: Get peer-country data (DB-IP Lite, CC BY 4.0)
+        shell: pwsh
+        run: |
+          $ok = $false
+          foreach ($m in 0, 1, 2) {
+            $d = (Get-Date).AddMonths(-$m).ToString('yyyy-MM')
+            try { Invoke-WebRequest "https://download.db-ip.com/free/dbip-country-lite-$d.csv.gz" -OutFile dbip.csv.gz; $ok = $true; break }
+            catch { Write-Host "not published: $d" }
+          }
+          if ($ok) { python tools/build_country_db.py dbip.csv.gz countries.bin }
+          else { Write-Warning "No country data this time: the Country column stays empty" }
       - name: Run automatic tests
         env:
           QT_QPA_PLATFORM: offscreen
         run: python -m pytest -q tests
       - name: Build STorrent.exe
-        run: >
-          python -m PyInstaller --noconfirm --clean --windowed --name STorrent --icon storrent.ico
-          --add-data "storrent.ico;." --add-data "storrent.png;." --collect-all libtorrent --collect-all av storrent.py
+        shell: pwsh
+        run: |
+          $extra = @()
+          if (Test-Path countries.bin) { $extra = @("--add-data", "countries.bin;.") }
+          python -m PyInstaller --noconfirm --clean --windowed --name STorrent --icon storrent.ico `
+            --add-data "storrent.ico;." --add-data "storrent.png;." --collect-all libtorrent --collect-all av @extra storrent.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Check the exe starts
         shell: pwsh
         run: |

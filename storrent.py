@@ -22,6 +22,10 @@ import queue
 import secrets
 import socket
 import threading
+import struct
+import zlib
+import bisect
+from array import array
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -1426,6 +1430,64 @@ class WebRemote:
             pass
 
 
+# ----------------------------------------------------------------------------
+# Peer country (2.2): countries.bin built from DB-IP Lite (CC BY 4.0) by tools/build_country_db.py
+# ----------------------------------------------------------------------------
+class CountryDB:
+    def __init__(self, data):
+        raw = zlib.decompress(data)
+        if raw[:5] != b"STCC1":
+            raise ValueError("not a country file")
+        n4, n6 = struct.unpack_from("<II", raw, 5)
+        pos = 13
+        self.v4 = array("I")
+        self.v4.frombytes(raw[pos:pos + 4 * n4])
+        pos += 4 * n4
+        self.c4 = raw[pos:pos + 2 * n4]
+        pos += 2 * n4
+        self.v6 = array("Q")
+        self.v6.frombytes(raw[pos:pos + 8 * n6])
+        pos += 8 * n6
+        self.c6 = raw[pos:pos + 2 * n6]
+        if sys.byteorder == "big":
+            self.v4.byteswap()
+            self.v6.byteswap()
+
+    def lookup(self, ip):
+        """Two-letter country code for an IP address, or "" if unknown / private."""
+        try:
+            a = ipaddress.ip_address(str(ip).split("%")[0])
+        except ValueError:
+            return ""
+        if getattr(a, "ipv4_mapped", None):
+            a = a.ipv4_mapped
+        if a.version == 4:
+            starts, codes, key = self.v4, self.c4, int(a)
+        else:
+            starts, codes, key = self.v6, self.c6, int(a) >> 64
+        i = bisect.bisect_right(starts, key) - 1
+        if i < 0:
+            return ""
+        cc = codes[2 * i:2 * i + 2].decode("ascii")
+        return "" if cc == "--" else cc
+
+
+_country_db = None
+
+
+def country_of(ip):
+    """Loads countries.bin the first time it is needed (about 0.1 s). Never raises."""
+    global _country_db
+    if _country_db is None:
+        _country_db = False
+        try:
+            with open(resource_path("countries.bin"), "rb") as f:
+                _country_db = CountryDB(f.read())
+        except Exception:
+            pass
+    return _country_db.lookup(ip) if _country_db else ""
+
+
 class CreateTorrentWorker(QThread):
     done = pyqtSignal(str, str)   # (output path, error)
 
@@ -2664,8 +2726,9 @@ class STorrentClient(QMainWindow):
         pl.addStretch()
         self.tabs.addTab(play, "Playback")
         # Peers
-        self.peers_table = QTableWidget(0, 6)
-        self.peers_table.setHorizontalHeaderLabels(["IP", "Client", "Done %", "Down Speed", "Up Speed", "Flags"])
+        self.peers_table = QTableWidget(0, 7)
+        self.peers_table.setHorizontalHeaderLabels(["IP", "Client", "Done %", "Down Speed", "Up Speed", "Flags", "Country"])
+        self.peers_table.horizontalHeaderItem(6).setToolTip("Country of the peer's IP address (IP data: DB-IP.com)")
         self.peers_table.verticalHeader().setVisible(False)
         self.peers_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.peers_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
@@ -3771,6 +3834,7 @@ class STorrentClient(QMainWindow):
                 if p.flags & PF_ENC:
                     flags.append("enc")
                 set_cell(self.peers_table, i, 5, " ".join(flags))
+                set_cell(self.peers_table, i, 6, country_of(p.ip[0] if isinstance(p.ip, tuple) else p.ip))
 
         if full or current is self.trackers_table.parent():
             trs = h.trackers()
@@ -4368,9 +4432,12 @@ class STorrentClient(QMainWindow):
             "<a href='https://github.com/smartupworldwebsolutions/storrent'>source code on GitHub</a></p>"
             + (f"<p>Portable mode - data in {DATA_DIR}</p>" if is_portable() else "") +
             f"<p>libtorrent {lt.__version__}</p>"
-            "<br><p>Full-featured BitTorrent client: default and completed folders, watch folders, "
-            "proxy &amp; VPN binding, IP blocklists, bandwidth scheduler, transfer cap, labels, "
-            "RSS auto-downloader, torrent creator and sequential streaming.</p>")
+            "<br><p>Full-featured BitTorrent client: stream while downloading with the built-in player, "
+            "file converter, Microsoft Defender scan, VPN kill switch, phone remote control, bandwidth "
+            "priority, default and completed folders, watch folders, proxy &amp; VPN binding, IP blocklists, "
+            "scheduler, transfer cap, labels, RSS auto-downloader and torrent creator.</p>"
+            "<p style='font-size:small'>Peer countries: <a href='https://db-ip.com'>IP Geolocation by DB-IP</a> "
+            "(CC BY 4.0). Player and converter use FFmpeg.</p>")
         msg.exec()
 
     # ------------------------------------------------------------------ window events
