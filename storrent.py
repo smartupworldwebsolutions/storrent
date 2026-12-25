@@ -24,13 +24,19 @@ from PyQt6.QtWidgets import (
     QMessageBox, QSplitter, QSystemTrayIcon, QMenu, QStyle, QDialog, QListWidget,
     QStackedWidget, QFormLayout, QLineEdit, QComboBox, QGroupBox, QTreeWidget,
     QTreeWidgetItem, QGridLayout, QStyledItemDelegate, QStyleOptionProgressBar,
-    QAbstractItemView, QProgressBar
+    QAbstractItemView, QProgressBar, QSlider
 )
 from PyQt6.QtGui import (
     QAction, QPalette, QColor, QDesktopServices, QIcon, QPainter, QPen, QKeySequence
 )
 from PyQt6.QtCore import QTimer, Qt, QUrl, QThread, pyqtSignal, QPointF
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+try:                                   # built-in player (2.2); the app still works without it
+    from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
+    from PyQt6.QtMultimediaWidgets import QVideoWidget
+    HAS_PLAYER = True
+except Exception:
+    HAS_PLAYER = False
 
 
 # ----------------------------------------------------------------------------
@@ -112,6 +118,7 @@ DEFAULTS = {
     "theme": "System", "start_with_windows": False, "start_minimized": True,
     "append_incomplete_ext": False, "preallocate": False, "prevent_standby": True,
     "notify_complete": True, "check_updates": True, "watch_clipboard": False,
+    "builtin_player": True,
     # When a download completes
     "run_on_complete": False, "run_on_complete_cmd": "", "defender_scan": False,
     "when_done_action": "Nothing",
@@ -805,6 +812,145 @@ class StreamDialog(QDialog):
         self.timer.stop()
         super().reject()
 
+def fmt_clock(ms):
+    s = max(0, int(ms // 1000))
+    h, s = divmod(s, 3600)
+    m, s = divmod(s, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+class PlayerWindow(QWidget):
+    """Built-in video/audio player (Qt Multimedia, FFmpeg inside). Plays a file while it downloads."""
+    def __init__(self, path, on_fallback=None):
+        super().__init__(None, Qt.WindowType.Window)
+        self.path, self.on_fallback, self._seeking = path, on_fallback, False
+        self.setWindowTitle(f"{os.path.basename(path)} - {APP_NAME} Player")
+        self.setWindowIcon(app_icon())
+        self.resize(960, 600)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.video = QVideoWidget()
+        self.video.setStyleSheet("background: black;")
+        lay.addWidget(self.video, 1)
+        self.controls = QWidget()
+        cl = QHBoxLayout(self.controls)
+        cl.setContentsMargins(8, 4, 8, 6)
+        self.btn_play = QPushButton("⏸")
+        self.btn_play.setFixedWidth(40)
+        self.btn_play.setToolTip("Play / pause (Space)")
+        self.btn_play.clicked.connect(self.toggle_play)
+        cl.addWidget(self.btn_play)
+        self.lbl_time = QLabel("0:00 / 0:00")
+        cl.addWidget(self.lbl_time)
+        self.seek = QSlider(Qt.Orientation.Horizontal)
+        self.seek.setRange(0, 0)
+        self.seek.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
+        self.seek.sliderReleased.connect(self.do_seek)
+        cl.addWidget(self.seek, 1)
+        cl.addWidget(QLabel("🔊"))
+        self.vol = QSlider(Qt.Orientation.Horizontal)
+        self.vol.setRange(0, 100)
+        self.vol.setValue(80)
+        self.vol.setFixedWidth(90)
+        cl.addWidget(self.vol)
+        bf = QPushButton("⛶")
+        bf.setToolTip("Full screen (F or double-click, Esc to leave)")
+        bf.setFixedWidth(36)
+        bf.clicked.connect(self.toggle_fullscreen)
+        cl.addWidget(bf)
+        bo = QPushButton("Open in other player")
+        bo.setToolTip("Open this file in your default player (for example VLC)")
+        bo.clicked.connect(self.fallback)
+        cl.addWidget(bo)
+        lay.addWidget(self.controls)
+
+        self.audio = QAudioOutput()
+        self.audio.setVolume(0.8)
+        self.vol.valueChanged.connect(lambda v: self.audio.setVolume(v / 100))
+        self.player = QMediaPlayer()
+        self.player.setAudioOutput(self.audio)
+        self.player.setVideoOutput(self.video)
+        self.player.durationChanged.connect(self.on_duration)
+        self.player.positionChanged.connect(self.on_position)
+        self.player.playbackStateChanged.connect(self.on_state)
+        self.player.errorOccurred.connect(self.on_error)
+        for key, slot in (("Space", self.toggle_play), ("F", self.toggle_fullscreen), ("Esc", self.leave_fullscreen),
+                          ("Right", lambda: self.jump(10000)), ("Left", lambda: self.jump(-10000)),
+                          ("Up", lambda: self.vol.setValue(self.vol.value() + 5)),
+                          ("Down", lambda: self.vol.setValue(self.vol.value() - 5))):
+            a = QAction(self)
+            a.setShortcut(key)
+            a.triggered.connect(slot)
+            self.addAction(a)
+        self.player.setSource(QUrl.fromLocalFile(path))
+        self.player.play()
+
+    def toggle_play(self):
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.player.pause()
+        else:
+            self.player.play()
+
+    def on_state(self, state):
+        self.btn_play.setText("⏸" if state == QMediaPlayer.PlaybackState.PlayingState else "▶")
+
+    def on_duration(self, d):
+        self.seek.setRange(0, max(0, d))
+        self.on_position(self.player.position())
+
+    def on_position(self, pos):
+        if not self._seeking:
+            self.seek.setValue(pos)
+        self.lbl_time.setText(f"{fmt_clock(pos)} / {fmt_clock(self.player.duration())}")
+
+    def do_seek(self):
+        self._seeking = False
+        self.player.setPosition(self.seek.value())
+
+    def jump(self, ms):
+        self.player.setPosition(max(0, self.player.position() + ms))
+
+    def toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.leave_fullscreen()
+        else:
+            self.controls.hide()
+            self.showFullScreen()
+
+    def leave_fullscreen(self):
+        if self.isFullScreen():
+            self.showNormal()
+            self.controls.show()
+
+    def mouseDoubleClickEvent(self, _):
+        self.toggle_fullscreen()
+
+    def on_error(self, *_):
+        msg = self.player.errorString() or "This file cannot be played here."
+        self.player.stop()
+        r = QMessageBox.question(self, "Player", f"{msg}\n\nOpen it in your default player instead?")
+        if r == QMessageBox.StandardButton.Yes:
+            self.fallback()
+        else:
+            self.close()
+
+    def fallback(self):
+        self.player.pause()
+        if self.on_fallback:
+            self.on_fallback(self.path)
+        else:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self.path))
+        self.close()
+
+    def closeEvent(self, e):
+        try:
+            self.player.stop()
+            self.player.setSource(QUrl())
+        except Exception:
+            pass
+        super().closeEvent(e)
+
 
 class CreateTorrentWorker(QThread):
     done = pyqtSignal(str, str)   # (output path, error)
@@ -1209,6 +1355,9 @@ class PreferencesDialog(QDialog):
         dl.addWidget(self.chk("prevent_standby", "Prevent standby (sleep) while torrents are downloading"))
         dl.addWidget(self.chk("notify_complete", "Show a notification when a download completes"))
         dl.addWidget(self.chk("watch_clipboard", "Offer to add magnet links I copy (clipboard)"))
+        c = self.chk("builtin_player", "Play streams in the built-in STorrent player (off = your default player, e.g. VLC)")
+        c.setEnabled(HAS_PLAYER)
+        dl.addWidget(c)
         lay.addWidget(grp)
         if not IS_PACKAGED:
             grp = QGroupBox("Updates")
@@ -2842,6 +2991,17 @@ class STorrentClient(QMainWindow):
         self.open_media_path(path)
 
     def open_media_path(self, path):
+        if HAS_PLAYER and self.config.get("builtin_player", True):
+            try:
+                pw = PlayerWindow(path, on_fallback=self.open_external)
+                self.players = [p for p in getattr(self, "players", []) if p.isVisible()] + [pw]
+                pw.show()
+                return
+            except Exception as e:
+                self.log(f"Built-in player failed, using the default player: {e}")
+        self.open_external(path)
+
+    def open_external(self, path):
         QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
     def play_selected_file(self):
@@ -3511,6 +3671,11 @@ class STorrentClient(QMainWindow):
             return
         self._shutting_down = True
         self.timer.stop()
+        for pw in getattr(self, "players", []):
+            try:
+                pw.close()
+            except Exception:
+                pass
         try:
             self.ses.pause()
         except Exception:
@@ -3565,9 +3730,38 @@ def _log_uncaught(exc_type, exc, tb):
         pass
 
 
+def self_test():
+    """`STorrent.exe --selftest`: checks the parts PyInstaller can miss (used by the build). Exit 0 = ok."""
+    app = QApplication.instance() or QApplication(sys.argv)
+    problems = []
+    if not HAS_PLAYER:
+        problems.append("Qt Multimedia missing")
+    else:
+        try:
+            if not QMediaPlayer().isAvailable():
+                problems.append("media player backend (FFmpeg plugin) missing")
+        except Exception as e:
+            problems.append(f"media player: {e}")
+    for mod in SELFTEST_MODULES:
+        try:
+            __import__(mod)
+        except Exception as e:
+            problems.append(f"{mod}: {e}")
+    out = os.path.join(tempfile.gettempdir(), "storrent-selftest.txt")
+    with open(out, "w", encoding="utf-8") as f:
+        f.write("\n".join(problems) or "ok")
+    del app
+    return 1 if problems else 0
+
+
+SELFTEST_MODULES = []
+
+
 def main():
     sys.excepthook = _log_uncaught
     args = sys.argv[1:]
+    if "--selftest" in args:
+        return self_test()
     if IS_WIN:
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(f"{ORG}.STorrentPro")

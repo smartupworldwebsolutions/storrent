@@ -207,3 +207,39 @@ def test_stream_dialog_plays_when_buffered(win, monkeypatch):
     dlg = st.StreamDialog(win, h, 0)
     assert wait_for(lambda: played, 10)
     assert played[0].endswith("clip.mp4") and not dlg.isVisible()
+
+
+# ---------------------------------------------------------------- 2.2 built-in player
+def make_wav(seconds=2):
+    import wave
+    path = os.path.join(tempfile.mkdtemp(prefix="storrent-wav-"), "tone.wav")
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(8000)
+        w.writeframes(b"\x00\x10" * 8000 * seconds)
+    return path
+
+
+def test_fmt_clock():
+    assert st.fmt_clock(0) == "0:00" and st.fmt_clock(65_000) == "1:05" and st.fmt_clock(3_725_000) == "1:02:05"
+
+
+@pytest.mark.skipif(not st.HAS_PLAYER, reason="Qt Multimedia not installed")
+def test_player_window_loads_media(win):
+    path = make_wav()
+    win.config["builtin_player"] = True
+    win.open_media_path(path)
+    pw = win.players[-1]
+    assert wait_for(lambda: pw.player.duration() > 0, 10), pw.player.errorString()
+    pw.toggle_play()
+    pw.close()
+
+
+def test_player_off_uses_default_player(win, monkeypatch):
+    opened = []
+    monkeypatch.setattr(win, "open_external", lambda p: opened.append(p))
+    win.config["builtin_player"] = False
+    win.open_media_path("x.mp4")
+    assert opened == ["x.mp4"]
+    win.config["builtin_player"] = True

@@ -36,6 +36,12 @@ jobs:
           Start-Sleep -Seconds 12
           if ($p.HasExited) { Write-Error "STorrent.exe exited early (code $($p.ExitCode))"; exit 1 }
           Stop-Process -Id $p.Id -Force
+      - name: Self-test the exe (player plugins, converter)
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\STorrent\STorrent.exe -ArgumentList "--selftest" -PassThru -Wait
+          Get-Content "$env:TEMP\storrent-selftest.txt"
+          if ($p.ExitCode -ne 0) { Write-Error "Self-test failed (code $($p.ExitCode))"; exit 1 }
       - name: Install Inno Setup
         run: |
           if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
