@@ -56,7 +56,7 @@ except Exception:
 # Constants & paths
 # ----------------------------------------------------------------------------
 APP_NAME = "STorrent Pro"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 
 # Peer flags differ between libtorrent versions (e.g. utp_socket is gone in 2.1) - never assume they exist.
 def _pf(*names):
@@ -3983,7 +3983,7 @@ class STorrentClient(QMainWindow):
             self.webui = WebRemote(c.get("webui_port", 8090), c.get("webui_user", "admin"), c.get("webui_pass_hash", ""),
                                    c.get("webui_salt", ""), c.get("webui_lan_only", True))
             self.webui.snapshot = self.web_snapshot()
-            self.log(f"Remote control on: " + ", ".join(f"http://{ip}:{self.webui.port}/" for ip in lan_addresses()))
+            self.log("Remote control on: " + ", ".join(f"http://{ip}:{self.webui.port}/" for ip in lan_addresses()))
         except OSError as e:
             self.log(f"Remote control could not start on port {c.get('webui_port')}: {e}")
 

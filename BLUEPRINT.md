@@ -1,15 +1,16 @@
 # STorrent Pro - BLUEPRINT
-Last checked against the real code: 2026-12-25 (v2.1.0, storrent.py about 3,460 lines). Read the section for the area you touch, then the real code.
+Last checked against the real code: 2026-12-25 (v2.2.0, storrent.py about 4,500 lines). Read the section for the area you touch, then the real code.
 
 ## Index
 1. Files and build  2. Startup and single window  3. Data folder and settings  4. Session (libtorrent)
 5. Main window and list  6. Adding torrents  7. Completion pipeline  8. Store (MSIX) differences
-9. Plan for 2.2 normal downloads  10. Traps and past mistakes
+9. 2.2 features (built) + 2.3 plan  10. Traps and past mistakes
 
 ## 1. Files and build
 - `storrent.py` the whole app. `installer.iss` Inno Setup (Program Files, shortcuts, .torrent/magnet association, firewall rule, autostart option, uninstaller; AppMutex = STorrentProMutex).
 - `msix/AppxManifest.xml` Store package (version `__VERSION__` filled by CI as APP_VERSION + ".0"; file/protocol association; startupTask disabled by default).
-- `.github/workflows/build.yml`: on push to main or `claude/**`: pytest -> PyInstaller `--collect-all libtorrent` -> exe must stay running 12 s -> installer -> MSIX -> release (main only, tag v<APP_VERSION>).
+- `.github/workflows/build.yml`: on push to main or `claude/**`: download DB-IP + build countries.bin -> pytest -> PyInstaller `--collect-all libtorrent --collect-all av` (+ countries.bin if present) -> exe must stay running 12 s -> `STorrent.exe --selftest` (Qt Multimedia FFmpeg plugin + PyAV present; writes %TEMP%\storrent-selftest.txt) -> installer -> MSIX -> release (main only, tag v<APP_VERSION>).
+- `tools/build_country_db.py` (countries.bin format in its docstring). `requirements.txt`: PyQt6, libtorrent, av, psutil.
 - New version = change `APP_VERSION` in storrent.py AND `#define AppVersion` in installer.iss, update RELEASE_NOTES.md (shown on the release page).
 
 ## 2. Startup and single window
@@ -45,18 +46,17 @@ Last checked against the real code: 2026-12-25 (v2.1.0, storrent.py about 3,460 
 - No registry autostart (Windows Settings > Apps > Startup), no firewall rule, association via ms-settings:defaultapps, no update check, data folder redirected by Windows.
 - Still to test on a real PC with the Store version: association, data folder, one-window handover, boot start minimized.
 
-## 9. Plans (not built yet)
-### 2.2 = "everything uTorrent Pro has, free" (Mahmud 2026-12-25: "add everything utorrent pro has, don't miss anything")
-uTorrent Pro official list (utorrent.com/pro, checked 2026-12-25): built-in antivirus, HD player that plays while downloading, file converter for other devices, no ads, premium support; Pro+VPN = a CyberGhost subscription (cannot be bundled).
-Build in this order, one commit each, tests for each:
-1. Stream button + buffer bar: sequential + first/last on, wait until the first N MB (about 2% or 20 MB) of the file is contiguous (`h.have_piece`), show progress, then open.
-2. Built-in player window: QtMultimedia QMediaPlayer + QVideoWidget (FFmpeg backend in PyQt6-Qt6 wheels); play/pause/seek/volume/fullscreen; "Open in VLC / default player" fallback. Check that PyInstaller collects the multimedia plugins and that the MSIX still passes.
-3. File converter: PyAV (`av` package, bundles FFmpeg libs, GPL-3 compatible) in a QThread; presets Phone MP4 H.264 720p + AAC, Tablet 1080p, Audio MP3, Quick MP4 (remux, no re-encode); progress bar; right-click > Convert.
-4. Antivirus: right-click "Scan now with Microsoft Defender" (ScanWorker already exists).
-5. VPN kill switch: when bind_interface is set and that interface/IP disappears, pause all and show a red status; resume when it is back (check every 5 s with psutil or socket).
-6. Remote control (WebUI): small HTTP server on a QThread (http.server, no extra package), off by default, password (pbkdf2), port 8090, LAN only by default; mobile page: list, add magnet/URL, start/stop/remove; JSON API.
-7. Bandwidth allocation per torrent High/Normal/Low: only when a global limit is active, split the limit by weights 3/2/1 every 5 s with per-torrent set_download_limit/set_upload_limit; column "Bandwidth".
-8. Peer country column: DB-IP "IP to Country Lite" (CC BY 4.0, credit in About) as a compact range file, loaded lazily.
+## 9. 2.2 features (built 2026-12-25) and 2.3 plan
+2.2 = "everything uTorrent Pro has, free" (utorrent.com/pro: antivirus, HD player while downloading, converter, no ads; Pro+VPN = CyberGhost subscription, cannot be bundled).
+1. Stream: `stream_buffer_target` (2% of the file, 5-20 MB), `stream_piece_plan` (head pieces + last 2 pieces), `stream_buffer_status` (head counts only while contiguous). `StreamDialog` sets sequential + file priority 7 + `set_piece_deadline`, polls every 500 ms, "Play now" skips the wait. Entry: toolbar ⏵ Stream, right-click, Files tab double-click -> `_open_media` -> `play_path_now` -> `open_media_path`.
+2. Player: `PlayerWindow` (QMediaPlayer + QVideoWidget + QAudioOutput), keys Space/F/Esc/arrows, error -> offer default player. Setting `builtin_player` (Preferences > General). `HAS_PLAYER` false = default player. Windows kept in `self.players`, closed in `shutdown`.
+3. Converter: `convert_media(src, dst, preset, progress, cancelled)` with `CONVERT_PRESETS` (libx264 crf + veryfast, aac/mp3; "Quick MP4" = remux only for `REMUX_OK` codecs, else ValueError). Half-written output is deleted on error/cancel. `ConvertWorker` (QThread) + `ConvertDialog`; only for complete files (`open_converter`).
+4. Scan now: `scan_selected` (right-click) reuses `ScanWorker`.
+5. VPN kill switch: `check_vpn` every 5 s and at start; `local_interfaces` (psutil, up interfaces only) + `interface_present` (name or IP, None = unknown = never pause). Down -> `ses.pause()` + red `vpn_label`; back -> `apply_session_settings` + `ses.resume()`. Setting `vpn_kill_switch` (on by default, only active when `bind_interface` is set).
+6. Remote control: `WebRemote` = ThreadingHTTPServer on its own thread; it NEVER calls libtorrent. Reads `snapshot` (written by `web_snapshot` every tick), queues commands in `actions`, the window runs them in `run_web_actions` (on_tick). Auth: `check_basic_auth` (pbkdf2 200k, `webui_salt` + `webui_pass_hash`, no plain password stored); `client_allowed` (loopback + private/link-local when `webui_lan_only`); POST must be JSON (CSRF guard); hash must be 40/64 hex. `update_webui` starts/restarts/stops it after Preferences. Page = `WEBUI_PAGE`. API: GET /api/torrents, POST /api/add {url}, POST /api/action {hash, action: start|stop|remove|remove_data}.
+7. Bandwidth priority: `torrent_bandwidth` {ih: High|Low} (Normal not stored), weights 3/2/1. `allocate_bandwidth` every 5 s: only when a global limit is on, some torrent is not Normal, and 2+ torrents are active; `split_limit` gives a slow torrent 1.5x what it uses and shares the rest. Manual per-torrent limits are kept in `user_limits` and win (min). Limits are handed back when allocation stops (`bw_managed`). Column 12 "Bandwidth".
+8. Peer country: `CountryDB` / `country_of` (lazy load of `countries.bin` via `resource_path`; missing file = empty column). Peers tab column 6. Credit in About (CC BY 4.0 requires it).
+Test on pain before merge: Stream a video torrent (bar, then player opens); seek + full screen; Convert a finished video to Phone and MP3; right-click Scan; set Bind to your VPN, disconnect the VPN (red sign, transfers stop), reconnect; Preferences > Remote Control on + password, open the shown address on the phone; set a speed limit and High on one torrent; Peers tab Country column.
 ### 2.3
 - Languages (QTranslator; translations done by Gemini/Qwen, Claude only wires them), normal http/https/ftp download manager (segments, resume, clipboard, auto folders, checksum), browser extension later.
 
@@ -65,5 +65,9 @@ Build in this order, one commit each, tests for each:
 - PyQt6 aborts on an unhandled error in a slot: `_log_uncaught` writes `%TEMP%\storrent-error.log`; keep slots inside try/except where libtorrent can throw.
 - Re-ordering the list every second broke drag-select (fixed 2.1, section 5).
 - From Claude sessions tag pushes and release API calls are blocked; the workflow publishes the release itself.
+- New torrents are "paused + auto-managed" (queued) for about a second before libtorrent starts them: tests must wait for that, code must treat it as queued, not stopped (2.2).
+- PyAV: use `stream.codec_context.width/options/...`; `stream.width` etc. are deprecated (2.2). The MP3 decoder reports its name as "mp3float".
+- The web server thread must never touch libtorrent or Qt objects: snapshot + queue only (2.2).
+- Adding a table column: a saved header state from an older version restores fine (Qt adds the new column at the end, checked 2026-12-25).
 
-- signed: Claude Opus 5.5, windows-app project chat, 2026-12-25
+- signed: Claude Opus 5.5, windows-app project chat, 2026-12-25 (2.1); updated for 2.2 by Claude Opus 5.5, windows-app project chat, 2026-12-25

@@ -7,6 +7,10 @@ No ads, no trackers, no telemetry.
 Get the latest installer from the [Releases](../../releases) page.
 
 ## Features
+- Stream while downloading: buffer bar, built-in player (or your own, e.g. VLC)
+- File converter (phone / tablet-TV MP4, MP3, quick remux), Microsoft Defender scan
+- VPN kill switch, phone remote control (web page, password, home network only)
+- Bandwidth priority High/Normal/Low, peer country column
 - Single window: opening a .torrent or magnet link sends it to the running app
 - Starts with Windows (minimized to tray), light / dark / system theme
 - Choose files, folder and label when adding; drag & drop; .torrent URLs

@@ -1,8 +1,18 @@
 Free, ad-free BitTorrent client for Windows by Smartupworld.
 
-**Install:** download **STorrent-Pro-Setup-2.1.0.exe** below and run it.
+**Install:** download **STorrent-Pro-Setup-2.2.0.exe** below and run it.
 
 Windows may show a blue "Windows protected your PC" screen because the installer is new and not signed yet: click **More info → Run anyway**.
+
+**2.2.0 - everything uTorrent Pro has, free**
+- New: **Stream** button - buffers the start of a video (and its last pieces), then plays it while it downloads.
+- New: **built-in player** - play, pause, seek, volume, full screen (F), arrow keys; "Open in other player" (VLC etc.) any time. Turn off in Preferences > General.
+- New: **file converter** - right-click > Convert: Phone MP4 720p, Tablet/TV MP4 1080p, MP3 audio, or a quick MP4 without re-encoding.
+- New: **Scan with Microsoft Defender** in the right-click menu, any time.
+- New: **VPN kill switch** - when you bind STorrent to a VPN and the VPN drops, all transfers stop (red sign in the status bar) and start again when it is back.
+- New: **remote control from your phone** - Preferences > Remote Control: a web page on your home Wi-Fi, with password.
+- New: **bandwidth priority** High / Normal / Low (right-click) - shares your speed limit 3 : 2 : 1, with a Bandwidth column.
+- New: **peer country** column in the Peers tab (IP data by DB-IP, CC BY 4.0).
 
 **2.1.0 - fixes and new features**
 - Fixed: selecting many torrents by dragging the mouse (the list no longer jumps while you drag). New: Ctrl+A / Edit > Select All.

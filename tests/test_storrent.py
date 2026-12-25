@@ -393,7 +393,6 @@ def test_client_allowed():
 
 def _http(url, method="GET", body=None, user="admin", pw="secret1", ctype="application/json"):
     import base64
-    import urllib.error
     req = urllib.request.Request(url, method=method, data=json.dumps(body).encode() if body is not None else None)
     if user:
         req.add_header("Authorization", "Basic " + base64.b64encode(f"{user}:{pw}".encode()).decode())
@@ -402,7 +401,7 @@ def _http(url, method="GET", body=None, user="admin", pw="secret1", ctype="appli
     try:
         with urllib.request.urlopen(req, timeout=5) as r:
             return r.status, r.read()
-    except urllib.error.HTTPError as e:
+    except urllib.request.HTTPError as e:
         return e.code, e.read()
 
 
