@@ -952,6 +952,240 @@ class PlayerWindow(QWidget):
         super().closeEvent(e)
 
 
+# ----------------------------------------------------------------------------
+# File converter (2.2): PyAV (FFmpeg inside). Runs in a QThread, never blocks the window.
+# ----------------------------------------------------------------------------
+CONVERT_PRESETS = {
+    "Phone - MP4 720p": {"ext": ".mp4", "height": 720, "crf": 23, "audio": "aac", "abr": 128000},
+    "Tablet / TV - MP4 1080p": {"ext": ".mp4", "height": 1080, "crf": 21, "audio": "aac", "abr": 160000},
+    "Audio only - MP3": {"ext": ".mp3", "height": None, "audio": "libmp3lame", "abr": 192000},
+    "Quick MP4 (no re-encode, fast)": {"ext": ".mp4", "remux": True},
+}
+REMUX_OK = {"h264", "hevc", "aac", "mp3", "ac3", "eac3", "alac", "opus", "mpeg4"}
+
+
+class ConvertCancelled(Exception):
+    pass
+
+
+def scaled_size(w, h, max_h):
+    """Keep the aspect ratio, never upscale, even numbers (H.264 needs them)."""
+    if not w or not h:
+        return 0, 0
+    if max_h and h > max_h:
+        w, h = w * max_h / h, max_h
+    return max(2, int(w) // 2 * 2), max(2, int(h) // 2 * 2)
+
+
+def convert_output_name(src, preset):
+    base = os.path.splitext(os.path.basename(src.replace(INCOMPLETE_EXT, "")))[0]
+    tag = preset.split(" - ")[0].split(" (")[0].replace(" / ", "-").replace(" ", "")
+    return os.path.join(os.path.dirname(src), f"{base} ({tag}){CONVERT_PRESETS[preset]['ext']}")
+
+
+def convert_media(src, dst, preset, progress=None, cancelled=lambda: False):
+    """Convert src to dst with a CONVERT_PRESETS entry. progress(0..1). Raises on error."""
+    import av
+    cfg = CONVERT_PRESETS[preset]
+    inp = av.open(src)
+    out = None
+    ok = False
+    try:
+        duration = (inp.duration / av.time_base) if inp.duration else 0
+        v_in = next((x for x in inp.streams.video), None)
+        a_in = next((x for x in inp.streams.audio), None)
+        if cfg.get("height") is None and not cfg.get("remux") and a_in is None:
+            raise ValueError("This file has no sound to convert.")
+        if v_in is None and a_in is None:
+            raise ValueError("This file has no video or audio.")
+        out = av.open(dst, "w")
+
+        def tick(t):
+            if cancelled():
+                raise ConvertCancelled()
+            if progress and duration and t is not None:
+                progress(min(1.0, max(0.0, float(t) / duration)))
+
+        if cfg.get("remux"):
+            streams = [x for x in (v_in, a_in) if x is not None]
+            bad = [x.codec_context.name for x in streams if x.codec_context.name not in REMUX_OK]
+            if bad:
+                raise ValueError(f"'{', '.join(bad)}' cannot go into MP4 without re-encoding. "
+                                 "Use the Phone or Tablet preset instead.")
+            omap = {x: out.add_stream_from_template(x) for x in streams}
+            for pkt in inp.demux(*streams):
+                if pkt.dts is None:
+                    continue
+                t = float(pkt.pts * pkt.time_base) if pkt.pts is not None else None
+                pkt.stream = omap[pkt.stream]
+                out.mux(pkt)
+                tick(t)
+        else:
+            use_video = cfg.get("height") is not None and v_in is not None
+            ov = oa = resampler = None
+            if use_video:
+                rate = v_in.average_rate or 30
+                ov = out.add_stream("libx264", rate=rate)
+                vw, vh = scaled_size(v_in.codec_context.width, v_in.codec_context.height, cfg["height"])
+                ov.codec_context.width, ov.codec_context.height = vw, vh
+                ov.codec_context.pix_fmt = "yuv420p"
+                ov.codec_context.options = {"crf": str(cfg["crf"]), "preset": "veryfast"}
+            if a_in is not None:
+                arate = a_in.codec_context.sample_rate or 44100
+                if cfg["audio"] == "aac" and arate not in (44100, 48000, 32000, 22050, 24000, 16000):
+                    arate = 48000
+                oa = out.add_stream(cfg["audio"], rate=arate)
+                oa.codec_context.bit_rate = cfg["abr"]
+                oa.codec_context.layout = "stereo"
+                resampler = av.AudioResampler(format=oa.codec_context.format.name, layout="stereo", rate=arate)
+            wanted = [x for x in ((v_in if use_video else None), a_in) if x is not None]
+            for pkt in inp.demux(*wanted):
+                for frame in pkt.decode():
+                    if pkt.stream is v_in and ov is not None:
+                        f2 = frame.reformat(width=vw, height=vh, format="yuv420p")
+                        for p in ov.encode(f2):
+                            out.mux(p)
+                    elif pkt.stream is a_in and oa is not None:
+                        frame.pts = None
+                        for rf in resampler.resample(frame):
+                            for p in oa.encode(rf):
+                                out.mux(p)
+                    tick(frame.time)
+            if oa is not None:
+                for rf in resampler.resample(None):
+                    for p in oa.encode(rf):
+                        out.mux(p)
+            for o in (ov, oa):
+                if o is not None:
+                    for p in o.encode(None):
+                        out.mux(p)
+        ok = True
+        if progress:
+            progress(1.0)
+    finally:
+        inp.close()
+        if out is not None:
+            out.close()
+        if not ok:
+            try:
+                os.remove(dst)
+            except OSError:
+                pass
+
+
+class ConvertWorker(QThread):
+    progress = pyqtSignal(int)          # 0..1000
+    done = pyqtSignal(str)              # "" = ok, else the error
+
+    def __init__(self, src, dst, preset):
+        super().__init__()
+        self.src, self.dst, self.preset, self.stop = src, dst, preset, False
+
+    def run(self):
+        try:
+            convert_media(self.src, self.dst, self.preset, lambda f: self.progress.emit(int(f * 1000)),
+                          lambda: self.stop)
+            self.done.emit("")
+        except ConvertCancelled:
+            self.done.emit("Cancelled.")
+        except Exception as e:
+            self.done.emit(str(e) or e.__class__.__name__)
+
+
+class ConvertDialog(QDialog):
+    """Right-click > Convert: make a copy that plays on a phone, tablet/TV, or just the audio."""
+    def __init__(self, client, src):
+        super().__init__(client)
+        self.client, self.src, self.worker = client, src, None
+        self.setWindowTitle("Convert for another device")
+        self.setMinimumWidth(520)
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(f"<b>{os.path.basename(src)}</b>"))
+        form = QFormLayout()
+        self.cmb = QComboBox()
+        self.cmb.addItems(list(CONVERT_PRESETS))
+        self.cmb.currentTextChanged.connect(self.update_out)
+        form.addRow("Make it for:", self.cmb)
+        orow = QHBoxLayout()
+        self.out = QLineEdit()
+        orow.addWidget(self.out)
+        bb = QPushButton("...")
+        bb.setFixedWidth(30)
+        bb.clicked.connect(self.browse)
+        orow.addWidget(bb)
+        form.addRow("Save as:", orow)
+        lay.addLayout(form)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        lay.addWidget(self.bar)
+        self.msg = QLabel("Quick MP4 only changes the container (seconds). The others re-encode (can take a while).")
+        self.msg.setWordWrap(True)
+        lay.addWidget(self.msg)
+        row = QHBoxLayout()
+        row.addStretch()
+        self.btn_go = QPushButton("Convert")
+        self.btn_go.clicked.connect(self.start)
+        row.addWidget(self.btn_go)
+        self.btn_close = QPushButton("Close")
+        self.btn_close.clicked.connect(self.close)
+        row.addWidget(self.btn_close)
+        lay.addLayout(row)
+        self.update_out(self.cmb.currentText())
+
+    def update_out(self, preset):
+        self.out.setText(convert_output_name(self.src, preset))
+
+    def browse(self):
+        p, _ = QFileDialog.getSaveFileName(self, "Save converted file as", self.out.text())
+        if p:
+            self.out.setText(p)
+
+    def start(self):
+        dst = self.out.text().strip()
+        if not dst or os.path.abspath(dst) == os.path.abspath(self.src):
+            self.msg.setText("Choose a different file name for the converted copy.")
+            return
+        try:
+            import av  # noqa: F401
+        except Exception:
+            self.msg.setText("The converter is not included in this build.")
+            return
+        self.btn_go.setEnabled(False)
+        self.cmb.setEnabled(False)
+        self.btn_close.setText("Cancel")
+        self.msg.setText("Converting...")
+        self.worker = ConvertWorker(self.src, dst, self.cmb.currentText())
+        self.worker.progress.connect(self.bar.setValue)
+        self.worker.done.connect(self.finished_convert)
+        self.worker.start()
+
+    def finished_convert(self, err):
+        self.btn_close.setText("Close")
+        self.btn_go.setEnabled(True)
+        self.cmb.setEnabled(True)
+        dst = self.worker.dst
+        self.worker = None
+        if err:
+            self.msg.setText(f"Not converted: {err}")
+            self.client.log(f"Convert failed: {os.path.basename(self.src)}: {err}")
+        else:
+            self.msg.setText(f"Done: {dst}")
+            self.client.log(f"Converted {os.path.basename(self.src)} -> {dst}")
+            self.client.notify("Conversion finished", os.path.basename(dst))
+
+    def close(self):
+        if self.worker is not None:
+            self.worker.stop = True
+            return
+        super().close()
+
+    def closeEvent(self, e):
+        if self.worker is not None:
+            self.worker.stop = True
+            self.worker.wait(5000)
+        super().closeEvent(e)
+
+
 class CreateTorrentWorker(QThread):
     done = pyqtSignal(str, str)   # (output path, error)
 
@@ -2704,6 +2938,7 @@ class STorrentClient(QMainWindow):
         m = QMenu(self)
         self._menu_action(m, "Open Containing Folder", None, lambda: self.open_folder(h))
         self._menu_action(m, "Stream (buffer, then play)", None, self.play_largest_file)
+        self._menu_action(m, "Convert for Phone / TV / MP3...", None, self.convert_largest_file)
         m.addSeparator()
         self._menu_action(m, "Start", None, lambda: self.set_state_selected(False))
         self._menu_action(m, "Force Start", None, lambda: self.set_state_selected(False, force=True))
@@ -2954,6 +3189,7 @@ class STorrentClient(QMainWindow):
         m = QMenu(self)
         self._menu_action(m, "Stream / Play File", None, self.play_selected_file)
         self._menu_action(m, "Open Containing Folder", None, self.open_selected_file_folder)
+        self._menu_action(m, "Convert for Phone / TV / MP3...", None, self.convert_selected_file)
         m.addSeparator()
         self._menu_action(m, "Don't Download (Skip)", None, lambda: self.set_file_priority(0))
         if self.config.get("fine_priorities"):
@@ -3000,6 +3236,33 @@ class STorrentClient(QMainWindow):
             except Exception as e:
                 self.log(f"Built-in player failed, using the default player: {e}")
         self.open_external(path)
+
+    def open_converter(self, h, idx):
+        if idx is None:
+            return
+        try:
+            complete = h.file_progress()[idx] >= h.torrent_file().files().file_size(idx)
+        except Exception:
+            complete = False
+        path = self._file_path(h, idx)
+        if path.endswith(INCOMPLETE_EXT):
+            path = path[:-len(INCOMPLETE_EXT)]
+        if not complete or not os.path.exists(path):
+            QMessageBox.information(self, "Convert", "This file has not finished downloading yet. "
+                                    "Convert it when it is complete.")
+            return
+        ConvertDialog(self, path).show()
+
+    def convert_selected_file(self):
+        h = self.get_selected_handle()
+        rows = self.files_table.selectionModel().selectedRows()
+        if h and h.has_metadata() and rows:
+            self.open_converter(h, rows[0].row())
+
+    def convert_largest_file(self):
+        h = self.get_selected_handle()
+        if h and h.has_metadata():
+            self.open_converter(h, pick_stream_file(h.torrent_file().files()))
 
     def open_external(self, path):
         QDesktopServices.openUrl(QUrl.fromLocalFile(path))
@@ -3754,7 +4017,7 @@ def self_test():
     return 1 if problems else 0
 
 
-SELFTEST_MODULES = []
+SELFTEST_MODULES = ["av"]
 
 
 def main():

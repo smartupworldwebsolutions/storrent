@@ -5,7 +5,7 @@ cd /d "%~dp0"
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt pyinstaller
 python -m PyInstaller --noconfirm --clean --windowed --name STorrent --icon storrent.ico ^
-  --add-data "storrent.ico;." --add-data "storrent.png;." --collect-all libtorrent storrent.py
+  --add-data "storrent.ico;." --add-data "storrent.png;." --collect-all libtorrent --collect-all av storrent.py
 if errorlevel 1 goto :fail
 "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" installer.iss
 if errorlevel 1 goto :fail

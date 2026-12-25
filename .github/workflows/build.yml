@@ -28,7 +28,7 @@ jobs:
       - name: Build STorrent.exe
         run: >
           python -m PyInstaller --noconfirm --clean --windowed --name STorrent --icon storrent.ico
-          --add-data "storrent.ico;." --add-data "storrent.png;." --collect-all libtorrent storrent.py
+          --add-data "storrent.ico;." --add-data "storrent.png;." --collect-all libtorrent --collect-all av storrent.py
       - name: Check the exe starts
         shell: pwsh
         run: |

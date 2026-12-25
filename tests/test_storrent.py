@@ -243,3 +243,93 @@ def test_player_off_uses_default_player(win, monkeypatch):
     win.open_media_path("x.mp4")
     assert opened == ["x.mp4"]
     win.config["builtin_player"] = True
+
+
+# ---------------------------------------------------------------- 2.2 converter
+def make_test_video(seconds=1, w=160, h=120, vcodec="mpeg4", ext=".avi"):
+    import av
+    from fractions import Fraction
+    path = os.path.join(tempfile.mkdtemp(prefix="storrent-vid-"), "sample" + ext)
+    out = av.open(path, "w")
+    vs = out.add_stream(vcodec, rate=10)
+    vs.width, vs.height, vs.pix_fmt = w, h, "yuv420p"
+    aus = out.add_stream("aac" if ext == ".mp4" else "mp2", rate=44100)
+    aus.layout = "mono"
+    for i in range(seconds * 10):
+        f = av.VideoFrame(w, h, "yuv420p")
+        for plane in f.planes:
+            plane.update(bytes([i * 20 % 256]) * plane.buffer_size)
+        f.pts = i
+        f.time_base = Fraction(1, 10)
+        for p in vs.encode(f):
+            out.mux(p)
+    n = 0
+    while n < 44100 * seconds:
+        af = av.AudioFrame(format="s16", layout="mono", samples=1024)
+        af.planes[0].update(b"\x00\x01" * 1024)
+        af.sample_rate, af.pts, af.time_base = 44100, n, Fraction(1, 44100)
+        for p in aus.encode(af):
+            out.mux(p)
+        n += 1024
+    for s in (vs, aus):
+        for p in s.encode(None):
+            out.mux(p)
+    out.close()
+    return path
+
+
+def test_scaled_size_and_names():
+    assert st.scaled_size(1920, 1080, 720) == (1280, 720)
+    assert st.scaled_size(640, 360, 720) == (640, 360)          # never upscale
+    assert st.scaled_size(1001, 563, 720) == (1000, 562)        # even numbers
+    assert st.convert_output_name(r"C:\dl\Movie.mkv.!st".replace("\\", os.sep), "Phone - MP4 720p").endswith(
+        "Movie (Phone).mp4")
+    assert st.convert_output_name("a/b.mkv", "Audio only - MP3").endswith("b (Audioonly).mp3")
+
+
+@pytest.mark.parametrize("preset", ["Phone - MP4 720p", "Tablet / TV - MP4 1080p", "Audio only - MP3"])
+def test_convert_presets(preset):
+    import av
+    src = make_test_video()
+    dst = st.convert_output_name(src, preset)
+    seen = []
+    st.convert_media(src, dst, preset, seen.append)
+    assert seen and seen[-1] == 1.0
+    with av.open(dst) as c:
+        assert c.duration and c.duration / av.time_base > 0.5
+        if preset.startswith("Audio"):
+            assert not c.streams.video and c.streams.audio[0].codec_context.name.startswith("mp3")
+        else:
+            assert c.streams.video[0].codec_context.name == "h264"
+            assert c.streams.audio[0].codec_context.name == "aac"
+
+
+def test_convert_quick_remux_and_refuse():
+    import av
+    src = make_test_video(vcodec="libx264", ext=".mp4")
+    dst = src.replace(".mp4", " (Quick).mp4")
+    st.convert_media(src, dst, "Quick MP4 (no re-encode, fast)")
+    with av.open(dst) as c:
+        assert c.streams.video[0].codec_context.name == "h264"
+    bad = make_test_video(vcodec="mpeg4", ext=".avi")              # mp2 audio cannot be copied into mp4
+    with pytest.raises(ValueError):
+        st.convert_media(bad, bad + ".mp4", "Quick MP4 (no re-encode, fast)")
+    assert not os.path.exists(bad + ".mp4")                         # half-written file removed
+
+
+def test_convert_cancel_removes_file():
+    src = make_test_video(seconds=2)
+    dst = src + ".out.mp4"
+    with pytest.raises(st.ConvertCancelled):
+        st.convert_media(src, dst, "Phone - MP4 720p", cancelled=lambda: True)
+    assert not os.path.exists(dst)
+
+
+def test_convert_dialog_runs(win):
+    src = make_test_video()
+    dlg = st.ConvertDialog(win, src)
+    dlg.cmb.setCurrentText("Audio only - MP3")
+    dlg.start()
+    assert wait_for(lambda: dlg.worker is None, 30)
+    assert dlg.msg.text().startswith("Done"), dlg.msg.text()
+    dlg.close()
