@@ -4,7 +4,7 @@
 - Version in code: **2.1.0** on branch `claude/v2.1` (not merged yet). Live: v2.0.4 (GitHub release, website, Store version not confirmed).
 - Waiting for Mahmud: download the test build from the branch's GitHub Actions run, try it on pain, then say "merge".
 - After merge: GitHub publishes release v2.1.0 by itself; then a Microsoft Store update submission (Partner Center > STorrent Pro > Start update, upload the MSIX from the Actions run).
-- Next round: **2.2 = normal (http/https/ftp) downloads** - plan in BLUEPRINT.md section 9.
+- Next round: **2.2 = everything uTorrent Pro has** (stream + buffer, built-in player, converter, Scan now, VPN kill switch, phone remote control, High/Normal/Low bandwidth, peer country) - plan in BLUEPRINT.md section 9. Build it in a FRESH chat, after 2.1 is merged. 2.3 = languages + normal web downloads.
 
 ## What exists
 - One app file `storrent.py` (Python 3.11, PyQt6, libtorrent 2.x), installer `installer.iss` (Inno Setup), Store package `msix/`.

@@ -45,10 +45,20 @@ Last checked against the real code: 2026-12-25 (v2.1.0, storrent.py about 3,460 
 - No registry autostart (Windows Settings > Apps > Startup), no firewall rule, association via ms-settings:defaultapps, no update check, data folder redirected by Windows.
 - Still to test on a real PC with the Store version: association, data folder, one-window handover, boot start minimized.
 
-## 9. Plan for 2.2 normal downloads (not built yet)
-- New `HttpDownload` engine in a QThread pool: HEAD/GET with Range, N segments (default 8) written into one pre-sized file, state saved in `DATA_DIR\http\<id>.json` for resume, retry with backoff, "refresh link" for expired URLs, speed limit shared with the scheduler/🐢, checksum check, Last-Modified timestamp, auto folders by file type, batch URLs.
-- UI: a "Downloads" group in the sidebar (same table, own columns) and "+ Download URL" button; clipboard offer extended to http links.
-- Browser extension = 2.3 (needs Native Messaging host).
+## 9. Plans (not built yet)
+### 2.2 = "everything uTorrent Pro has, free" (Mahmud 2026-12-25: "add everything utorrent pro has, don't miss anything")
+uTorrent Pro official list (utorrent.com/pro, checked 2026-12-25): built-in antivirus, HD player that plays while downloading, file converter for other devices, no ads, premium support; Pro+VPN = a CyberGhost subscription (cannot be bundled).
+Build in this order, one commit each, tests for each:
+1. Stream button + buffer bar: sequential + first/last on, wait until the first N MB (about 2% or 20 MB) of the file is contiguous (`h.have_piece`), show progress, then open.
+2. Built-in player window: QtMultimedia QMediaPlayer + QVideoWidget (FFmpeg backend in PyQt6-Qt6 wheels); play/pause/seek/volume/fullscreen; "Open in VLC / default player" fallback. Check that PyInstaller collects the multimedia plugins and that the MSIX still passes.
+3. File converter: PyAV (`av` package, bundles FFmpeg libs, GPL-3 compatible) in a QThread; presets Phone MP4 H.264 720p + AAC, Tablet 1080p, Audio MP3, Quick MP4 (remux, no re-encode); progress bar; right-click > Convert.
+4. Antivirus: right-click "Scan now with Microsoft Defender" (ScanWorker already exists).
+5. VPN kill switch: when bind_interface is set and that interface/IP disappears, pause all and show a red status; resume when it is back (check every 5 s with psutil or socket).
+6. Remote control (WebUI): small HTTP server on a QThread (http.server, no extra package), off by default, password (pbkdf2), port 8090, LAN only by default; mobile page: list, add magnet/URL, start/stop/remove; JSON API.
+7. Bandwidth allocation per torrent High/Normal/Low: only when a global limit is active, split the limit by weights 3/2/1 every 5 s with per-torrent set_download_limit/set_upload_limit; column "Bandwidth".
+8. Peer country column: DB-IP "IP to Country Lite" (CC BY 4.0, credit in About) as a compact range file, loaded lazily.
+### 2.3
+- Languages (QTranslator; translations done by Gemini/Qwen, Claude only wires them), normal http/https/ftp download manager (segments, resume, clipboard, auto folders, checksum), browser extension later.
 
 ## 10. Traps and past mistakes
 - Never assume libtorrent peer flags exist (`_pf`); `utp_socket` is gone in 2.1.
