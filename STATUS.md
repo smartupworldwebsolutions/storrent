@@ -1,10 +1,9 @@
 # STorrent Pro - STATUS
 
 ## NOW
-- Version in code: **2.2.0** on branch `claude/v2.2` (built on top of `claude/v2.1`, so it contains 2.1 too). Neither branch is merged. Live: v2.0.4.
-- 2.2 = everything uTorrent Pro has: Stream + buffer bar, built-in player, converter, Scan now, VPN kill switch, phone remote control, bandwidth High/Normal/Low, peer country. All 8 parts done, 40 tests.
-- Waiting for Mahmud: download the test build from the `claude/v2.2` GitHub Actions run, try it on pain (checklist in BLUEPRINT section 9), then say "merge".
-- Merge plan: merge `claude/v2.2` into main (it already holds v2.1), delete both branches. GitHub then publishes release v2.2.0 by itself. Then a Microsoft Store update (Partner Center > STorrent Pro > Start update, MSIX from the Actions run).
+- **2.2.0 merged to main on 2026-12-26** (Mahmud: "just do it", merged without a test on pain). main now holds 2.1 + 2.2. GitHub Actions publishes release v2.2.0 by itself.
+- Not yet tried on a real PC: stream + player on real videos, converter speed, phone remote control, VPN kill switch with a real VPN. Any problem Mahmud finds = a 2.2.x fix.
+- Waiting for Mahmud: Microsoft Store update (Partner Center > STorrent Pro > Start update, upload the MSIX from the main Actions run). Old branches `claude/v2.1`, `claude/v2.2` can be deleted (cloud sessions cannot delete branches).
 - Next round: 2.3 = languages + normal http/ftp downloads (BLUEPRINT section 9).
 
 ## What exists
