@@ -7,7 +7,7 @@
 - Next round: 2.3 = languages + normal http/ftp downloads (BLUEPRINT section 9).
 
 ## Mahmud's PC (checked 2026-12-31 from his paste)
-- He runs STorrent from the repo copy, not installed, so every pull updates it: `"C:\Users\mahmu\AppData\Local\Python\pythoncore-3.12-64\pythonw.exe" "C:\Users\mahmu\projects\windows-apps\storrent\storrent.py"`. Magnet and .torrent open commands point there too. "Start with Windows" was ticked but the Run key stayed empty (fixed in 2.2.1).
+- He runs STorrent from the repo copy, not installed, so every pull updates it: `"C:\Users\mahmu\AppData\Local\Python\pythoncore-3.12-64\pythonw.exe" "C:\Users\mahmu\projects\windows-apps\storrent\storrent.py"`. Magnet and .torrent open commands point there too. "Start with Windows" was ticked but the Run key stayed empty. 2026-12-31 11:16, on branch claude/v2.2.1, his paste: `version 2.2.1 | store app: False | saved: True | error: '' | on now: True`. Autostart is on; a restart test is still to do. Cause of the earlier empty key not confirmed. His clone is on claude/v2.2.1: after the merge he must `git checkout main ; git pull`.
 
 ## What exists
 - One app file `storrent.py` (Python 3.11, PyQt6, libtorrent 2.x), installer `installer.iss` (Inno Setup), Store package `msix/`.
