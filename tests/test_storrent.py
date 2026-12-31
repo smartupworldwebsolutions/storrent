@@ -515,3 +515,52 @@ def test_country_of_real_file_if_present():
     if not os.path.exists(st.resource_path("countries.bin")):
         pytest.skip("countries.bin is built by the GitHub build")
     assert st.country_of("8.8.8.8") == "US" and st.country_of("192.168.1.1") == ""
+
+
+# ---------------------------------------------------------------- 2.2.1 start with Windows
+class FakeWinreg:
+    """Pretend registry. blocked=True: writes are silently dropped (what happened on pain)."""
+    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ = 1, 2, 1
+
+    def __init__(self, blocked=False):
+        self.store, self.blocked = {}, blocked
+
+    class _Key:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def OpenKey(self, *a):
+        return self._Key()
+
+    def QueryValueEx(self, k, name):
+        if name not in self.store:
+            raise FileNotFoundError(name)
+        return self.store[name], 1
+
+    def SetValueEx(self, k, name, _r, _t, value):
+        if not self.blocked:
+            self.store[name] = value
+
+    def DeleteValue(self, k, name):
+        if name not in self.store:
+            raise FileNotFoundError(name)
+        del self.store[name]
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_set_autostart_checks_and_falls_back(monkeypatch, tmp_path, blocked):
+    fake = FakeWinreg(blocked)
+    monkeypatch.setitem(sys.modules, "winreg", fake)
+    monkeypatch.setattr(st, "IS_WIN", True)
+    monkeypatch.setattr(st, "IS_PACKAGED", False)
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    sfile = st.startup_folder_file()
+    assert st.set_autostart(True) is True and st.is_autostart()
+    if blocked:
+        assert os.path.exists(sfile) and "--minimized" in open(sfile).read()
+    else:
+        assert "--minimized" in fake.store[st.APP_NAME] and not os.path.exists(sfile)
+    assert st.set_autostart(False) is True and not st.is_autostart() and not os.path.exists(sfile)

@@ -3,7 +3,7 @@
 ; .torrent + magnet associations, firewall rule, and an uninstaller.
 
 #define AppName "STorrent Pro"
-#define AppVersion "2.2.0"
+#define AppVersion "2.2.1"
 #define AppExe "STorrent.exe"
 
 [Setup]
@@ -68,3 +68,7 @@ Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; Flags: nowait pos
 
 [UninstallRun]
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""{#AppName}"""; Flags: runhidden; RunOnceId: "DelFirewall"
+
+[UninstallDelete]
+; Start-with-Windows fallback file the app writes when the Run key is blocked (2.2.1)
+Type: files; Name: "{userstartup}\STorrent.cmd"

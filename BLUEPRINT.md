@@ -67,6 +67,7 @@ Test on pain before merge: Stream a video torrent (bar, then player opens); seek
 - From Claude sessions tag pushes and release API calls are blocked; the workflow publishes the release itself.
 - New torrents are "paused + auto-managed" (queued) for about a second before libtorrent starts them: tests must wait for that, code must treat it as queued, not stopped (2.2).
 - PyAV: use `stream.codec_context.width/options/...`; `stream.width` etc. are deprecated (2.2). The MP3 decoder reports its name as "mp3float".
+- Start with Windows (2.2.1): `set_autostart` writes the Run key, READS IT BACK, falls back to `startup_folder_file()` (Startup\\STorrent.cmd), never both; failure reason in `AUTOSTART_ERROR`, shown to the user. Cause: on pain (Python 3.12 from the Python install manager) the write was silently not kept; never trust a registry write without reading it back.
 - The web server thread must never touch libtorrent or Qt objects: snapshot + queue only (2.2).
 - Adding a table column: a saved header state from an older version restores fine (Qt adds the new column at the end, checked 2026-12-25).
 

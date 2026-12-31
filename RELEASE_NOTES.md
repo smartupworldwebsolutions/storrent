@@ -1,8 +1,11 @@
 Free, ad-free BitTorrent client for Windows by Smartupworld.
 
-**Install:** download **STorrent-Pro-Setup-2.2.0.exe** below and run it.
+**Install:** download **STorrent-Pro-Setup-2.2.1.exe** below and run it.
 
 Windows may show a blue "Windows protected your PC" screen because the installer is new and not signed yet: click **More info → Run anyway**.
+
+**2.2.1 - fix**
+- Fixed: "Start STorrent when Windows starts" could be ticked but silently not work. STorrent now checks that Windows kept the setting, uses the Startup folder if it is blocked, and tells you if both fail.
 
 **2.2.0 - everything uTorrent Pro has, free**
 - New: **Stream** button - buffers the start of a video (and its last pieces), then plays it while it downloads.

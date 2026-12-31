@@ -56,7 +56,7 @@ except Exception:
 # Constants & paths
 # ----------------------------------------------------------------------------
 APP_NAME = "STorrent Pro"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 
 # Peer flags differ between libtorrent versions (e.g. utp_socket is gone in 2.1) - never assume they exist.
 def _pf(*names):
@@ -418,35 +418,67 @@ def launch_command(extra=""):
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
-def is_autostart():
-    if not IS_WIN or IS_PACKAGED:
-        return False
+def startup_folder_file():
+    """Fallback when the Run key cannot be written: a small file in the user's Startup folder."""
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "Microsoft", "Windows", "Start Menu", "Programs", "Startup", f"{APP_NAME}.cmd")
+
+
+def _run_key_value():
     import winreg
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
-            winreg.QueryValueEx(k, APP_NAME)
-            return True
+            return winreg.QueryValueEx(k, APP_NAME)[0]
     except OSError:
+        return None
+
+
+def is_autostart():
+    if not IS_WIN or IS_PACKAGED:
         return False
+    return bool(_run_key_value()) or os.path.exists(startup_folder_file())
+
+
+AUTOSTART_ERROR = ""
 
 
 def set_autostart(enabled, minimized=True):
+    """Start with Windows on/off. Writes the Run key and reads it back; if Windows or security
+    software blocks that, uses the Startup folder. Returns True when the result is what was asked;
+    the reason for a failure is left in AUTOSTART_ERROR."""
+    global AUTOSTART_ERROR
+    AUTOSTART_ERROR = ""
     if not IS_WIN or IS_PACKAGED:
         return False
     import winreg
+    cmd = launch_command("--minimized" if minimized else "")
+    sfile = startup_folder_file()
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
             if enabled:
-                winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ,
-                                  launch_command("--minimized" if minimized else ""))
+                winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, cmd)
             else:
                 try:
                     winreg.DeleteValue(k, APP_NAME)
                 except FileNotFoundError:
                     pass
-        return True
-    except OSError:
+    except OSError as e:
+        AUTOSTART_ERROR = f"registry: {e}"
+    reg_ok = (_run_key_value() == cmd) if enabled else (_run_key_value() is None)
+    try:
+        if enabled and not reg_ok:
+            os.makedirs(os.path.dirname(sfile), exist_ok=True)
+            with open(sfile, "w", encoding="utf-8") as f:
+                f.write(f'@echo off\r\nstart "" {cmd}\r\n')
+            return True
+        if os.path.exists(sfile) and (not enabled or reg_ok):
+            os.remove(sfile)                     # one way of starting only, never two
+    except OSError as e:
+        AUTOSTART_ERROR = (AUTOSTART_ERROR + f"; startup folder: {e}").strip("; ")
         return False
+    if not reg_ok and not AUTOSTART_ERROR:
+        AUTOSTART_ERROR = "Windows did not keep the startup entry"
+    return reg_ok
 
 
 def register_associations():
@@ -2532,7 +2564,12 @@ class STorrentClient(QMainWindow):
         if IS_WIN:
             if new.get("start_with_windows") != is_autostart() or \
                     new.get("start_minimized") != old.get("start_minimized"):
-                set_autostart(new.get("start_with_windows"), new.get("start_minimized", True))
+                if not set_autostart(new.get("start_with_windows"), new.get("start_minimized", True)):
+                    self.log(f"Start with Windows could not be changed: {AUTOSTART_ERROR}")
+                    QMessageBox.warning(self, "Start with Windows",
+                                        f"Windows did not accept the change ({AUTOSTART_ERROR}).\n"
+                                        "Security software may be blocking it.")
+                    new["start_with_windows"] = is_autostart()
             if new.get("add_firewall_rule") != old.get("add_firewall_rule"):
                 firewall_rule(new.get("add_firewall_rule"))
         self.config = new
